@@ -1,32 +1,69 @@
-# Reims VMM 技术验证
+# Reims VMM
 
-本仓库用于决定 Reims-Go 的新虚拟化后端。当前只包含 Windows x64 的 WHP 最小探针、上游核查脚本和[技术选型报告](docs/decision.md)。尚无系统引导器、虚拟磁盘、网络、图形或用户镜像执行功能。项目暂未选定发行许可证，不发布软件包。
+Windows x64 自主 Rust 虚拟机监控器（直接基于 Windows Hypervisor Platform 与 `WinHvEmulation`，不依赖 QEMU / `qemu-img`）。
 
-## 在 Windows x64 上重复验证
+## 当前里程碑进展
 
-在具有 Windows Hypervisor Platform 接口和正常 Rust 链接环境的机器上运行。使用 stable Rust，首轮由 Cargo 按锁文件获取 windows-sys 和 windows-link。本机使用 Rust 1.100.1 的 x86_64-pc-windows-gnullvm 工具链及 MSYS2 CLANG64 链接器。令 clang64/bin 可从 PATH 找到。
+- **M1（已完成）**：`reims-vmm probe` — Windows x64 WHP 最小探针，验证分区创建、vCPU 执行、I/O 退出、xAPIC、看门狗取消与资源回收。
+- **M2（已完成）**：`reims-vmm boot` — 直接引导未修改的官方 Debian `amd64` netboot Linux 内核（`bzImage` + `initrd.gz`），支持 64 位直接启动（`startup_64`）、KASLR、最小 ACPI（RSDP/XSDT/FADT/DSDT `\_S5_`/MADT）、IOAPIC、8254 PIT、ACPI PM Timer、CMOS/RTC 与可交互 COM1 16550A 串口控制台（含 IRQ 4 双向中断与 ACPI S5 正常关机）。
+- **尚未实现（后续 M3+）**：SMP 多核、VirtIO 块设备与网卡、持久化磁盘安装、UEFI 固件与桌面图形。
+
+## 构建与验证
+
+在 Windows x64（已启用 Windows Hypervisor Platform）上使用 stable Rust 与 MSYS2 CLANG64（`clang64/bin` 在 `PATH` 中）执行：
 
 ```powershell
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo run --locked --release
+cargo build --locked --release
 ```
 
-探针不修改 Windows 设置。使用系统 DLL 静态导入，缺失 WinHvPlatform.dll 时进程可能在 main 前加载失败，尚不可作为客户端启动依赖。非 Windows x64 构建返回不支持。程序不接受外部客体代码。单元测试不创建分区，最后一条命令才执行硬件验证。
-
-每次先运行基础配置。若 WHP 报告支持本地 APIC，再单独创建开启 xAPIC 的分区。1 个 vCPU 在 4 KiB 只读可执行客体页运行 8 字节固定指令。每次端口写入只由宿主检查，验证顺序、值、端口和指令位置。两次写入均须成功。基础模式要求 HLT 退出。xAPIC 模式允许最后一次运行由看门狗取消，并明确报告 CANCELED_AFTER_IO，不将取消计为观测到 HLT。报告 PASS 前显式清理分区。看门狗依赖系统支持取消，不能代替生产环境的进程级超时。
-
-## 核对上游源码与系统 DLL
-
-使用 PowerShell 7 和 llvm-readobj。参数指向[报告](docs/decision.md)指定版本的本地源码目录。脚本只读取文件，不调用上游构建脚本，不下载运行时。以下为调用形式。
+### 运行 M1 探针（无需镜像）
 
 ```powershell
-./scripts/Compare-WhpExports.ps1 -OpenVmm $openVmmRoot -Crosvm $crosvmRoot -ReadObj $llvmReadObj | ConvertTo-Json -Depth 4
+.\target\release\reims-vmm.exe probe
 ```
 
-OpenVMM 的 .def、延迟加载声明和 crosvm 三个源文件中的直接调用使用不同统计范围。结果仅用于筛查潜在缺失接口，不代表二进制导入表或操作系统支持率。
+### 运行 M2：引导官方 Debian Netboot 内核
+
+仅从 Debian 官方源下载原件并核对 `SHA256SUMS`，保存在仓库外的数据目录（例如 `D:\Data\reims-go\images\debian-netboot-amd64`）：
+
+- `https://deb.debian.org/debian/dists/stable/main/installer-amd64/current/images/SHA256SUMS`
+- `netboot/debian-installer/amd64/linux`
+- `netboot/debian-installer/amd64/initrd.gz`
+
+**交互式串口启动（按 `Ctrl+]` 退出）：**
+
+```powershell
+.\target\release\reims-vmm.exe boot `
+  --kernel "D:\Data\reims-go\images\debian-netboot-amd64\linux" `
+  --initrd "D:\Data\reims-go\images\debian-netboot-amd64\initrd.gz" `
+  --cmdline "console=ttyS0,115200n8 DEBIAN_FRONTEND=text" `
+  --memory-mib 1024
+```
+
+**自动化回归验证（交互选择语言 → 切入安装器 shell → 检查中断与时钟源 → `poweroff` 正常关机）：**
+
+```powershell
+.\target\release\reims-vmm.exe boot `
+  --kernel "D:\Data\reims-go\images\debian-netboot-amd64\linux" `
+  --initrd "D:\Data\reims-go\images\debian-netboot-amd64\initrd.gz" `
+  --cmdline "console=ttyS0,115200n8 DEBIAN_FRONTEND=text" `
+  --memory-mib 1024 `
+  --timeout-secs 20 `
+  --send-delay-ms 300 `
+  --send-after "for help=2\r" `
+  --send-after "location=\x012" `
+  --send-after "built-in shell=uname -a; grep -E 'LOC:|ttyS0|IO-APIC' /proc/interrupts; poweroff\r" `
+  --non-interactive
+```
+
+## 上游源码核对脚本与选型报告
+
+- 技术选型与决策记录见 [docs/decision.md](docs/decision.md)。
+- 上游 WHP 导出核对脚本见 [scripts/Compare-WhpExports.ps1](scripts/Compare-WhpExports.ps1)。
 
 ## 开发边界
 
-所有发布级后端均作为独立进程接入，实验代码不进入已有 macOS 启动链。候选运行时必须能在无 QEMU 和 qemu-img 的条件下完成预定路径。所有操作系统文件只从发行方正式渠道获取，保存在用户数据目录，禁止提交镜像、磁盘、快照或第三方二进制。
+所有发布级后端均作为独立进程接入，实验代码不进入已有 macOS 启动链。候选运行时必须在无 QEMU 与 `qemu-img` 条件下完成验证。所有操作系统文件只从发行方官方渠道获取并保存在用户数据目录，禁止将镜像、磁盘、快照或第三方二进制提交进仓库。

@@ -3,8 +3,8 @@
 version = 4
 
 [[package]]
-name = "reims-vmm-probe"
-version = "0.1.0"
+name = "reims-vmm"
+version = "0.2.0"
 dependencies = [
  "windows-sys",
 ]
