@@ -2,8 +2,11 @@
 
 mod acpi;
 mod boot;
+mod cloud_init;
+mod control;
 mod devices;
 mod memory;
+mod net;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod vm;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -15,10 +18,41 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use control::ControlSpec;
 use devices::virtio::blk::DiskSpec;
+use net::{DEFAULT_GUEST_MAC, NetConfig, PortForwardSpec, parse_mac};
 
 const DEFAULT_CMDLINE: &str = "console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8";
 const MAX_CPUS: u8 = 8;
+
+/// Standardized CLI/VMM exit codes.
+const EXIT_OK: u8 = 0;
+const EXIT_RUNTIME_ERR: u8 = 1;
+const EXIT_CLI_ERR: u8 = 2;
+const EXIT_WHP_UNAVAILABLE: u8 = 3;
+const EXIT_REBOOT: u8 = 10;
+
+enum AppError {
+    Cli(String),
+    WhpUnavailable(String),
+    Runtime(String),
+}
+
+impl AppError {
+    fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Cli(_) => ExitCode::from(EXIT_CLI_ERR),
+            Self::WhpUnavailable(_) => ExitCode::from(EXIT_WHP_UNAVAILABLE),
+            Self::Runtime(_) => ExitCode::from(EXIT_RUNTIME_ERR),
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Cli(m) | Self::WhpUnavailable(m) | Self::Runtime(m) => m,
+        }
+    }
+}
 
 fn print_usage() {
     eprintln!(
@@ -30,21 +64,37 @@ fn print_usage() {
       Boot an x86_64 Linux bzImage directly on WHP with serial console on COM1.
 
 Options:
-  --kernel <path>         Path to Linux bzImage (required)
-  --initrd <path>         Path to initial ramdisk (optional, e.g. initrd.gz)
-  --cmdline <string>      Kernel command line
-                          (default: \"{DEFAULT_CMDLINE}\")
-  --cpus <N>              Number of virtual CPUs, 1..={MAX_CPUS} (default: 1)
-  --memory-mib <MiB>      Guest RAM size in MiB (default: 1024)
-  --disk <path>[,ro]      Attach RAW disk via virtio-blk (repeatable: /dev/vda, /dev/vdb, ...)
-  --no-rng                Disable default virtio-rng entropy device
-  --timeout-secs <secs>   Stop VM automatically after N seconds
-  --expect <text>         Stop VM with success once serial output contains <text>
-  --send <text>           Send literal text to COM1 (supports \\r, \\n, \\xNN)
-  --send-after <pat=txt>  Wait until serial contains <pat>, then send <txt>
-  --send-delay-ms <ms>    Delay before sending scripted input (default: 500)
-  --non-interactive       Do not attach stdin / raw console mode
-  --verbose               Print boot layout, SMP INIT/SIPI, and unhandled MSR diagnostics"
+  --kernel <path>                    Path to Linux bzImage (required)
+  --initrd <path>                    Path to initial ramdisk (optional, e.g. initrd.gz)
+  --cmdline <string>                 Kernel command line
+                                     (default: \"{DEFAULT_CMDLINE}\")
+  --cpus <N>                         Number of virtual CPUs, 1..={MAX_CPUS} (default: 1)
+  --memory-mib <MiB>                 Guest RAM size in MiB (default: 1024)
+  --disk <path>[,ro]                 Attach RAW disk via virtio-blk (repeatable)
+  --cloud-init-user-data <path>      Attach NoCloud ISO-9660 CIDATA disk with user-data
+  --cloud-init-meta-data <path>      Optional meta-data for CIDATA seed disk
+  --cloud-init-network-config <path> Optional network-config for CIDATA seed disk
+  --net                              Enable virtio-net user-mode networking (10.0.2.0/24)
+  --mac <xx:xx:xx:xx:xx:xx>          Guest MAC address (implies --net; default 52:54:00:12:34:56)
+  --port-forward <[127.0.0.1:]h:g>   Forward TCP 127.0.0.1:h -> guest:g (repeatable, implies --net)
+  --no-rng                           Disable default virtio-rng entropy device
+  --control <spec>                   Control Plane RPC v1: 'stdio' or 'pipe:\\\\.\\pipe\\<name>'
+  --serial-log <path>                Write/append guest COM1 TX output to file
+  --quiet-serial                     Suppress printing COM1 TX output to host stdout
+  --timeout-secs <secs>              Stop VM automatically after N seconds
+  --expect <text>                    Stop VM with success once serial output contains <text>
+  --send <text>                      Send literal text to COM1 (supports \\r, \\n, \\xNN)
+  --send-after <pat=txt>             Wait until serial contains <pat>, then send <txt>
+  --send-delay-ms <ms>               Delay before sending scripted input (default: 500)
+  --non-interactive                  Do not attach stdin / raw console mode
+  --verbose                          Print boot layout, devices, and unhandled MSR diagnostics
+
+Exit codes:
+  0  Clean stop (poweroff / expect matched / escape / force stop)
+  1  VMM runtime error
+  2  CLI / configuration error
+  3  Windows Hypervisor Platform (WHP) unavailable
+  10 Guest requested reboot"
     );
 }
 
@@ -93,14 +143,23 @@ fn unescape_input(raw: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-fn run_boot_cli(args: &[String]) -> Result<(), String> {
+fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
     let mut kernel_path: Option<PathBuf> = None;
     let mut initrd_path: Option<PathBuf> = None;
     let mut cmdline = DEFAULT_CMDLINE.to_owned();
     let mut vcpu_count: u8 = 1;
     let mut memory_mib: usize = 1024;
     let mut disks: Vec<DiskSpec> = Vec::new();
+    let mut ci_user_data_path: Option<PathBuf> = None;
+    let mut ci_meta_data_path: Option<PathBuf> = None;
+    let mut ci_net_cfg_path: Option<PathBuf> = None;
+    let mut enable_net = false;
+    let mut guest_mac = DEFAULT_GUEST_MAC;
+    let mut port_forwards: Vec<PortForwardSpec> = Vec::new();
     let mut enable_rng = true;
+    let mut control: Option<ControlSpec> = None;
+    let mut serial_log: Option<PathBuf> = None;
+    let mut quiet_serial = false;
     let mut timeout_secs: Option<u64> = None;
     let mut expect: Option<String> = None;
     let mut send_delay_ms: u64 = 500;
@@ -113,105 +172,242 @@ fn run_boot_cli(args: &[String]) -> Result<(), String> {
         match args[i].as_str() {
             "--kernel" => {
                 i += 1;
-                kernel_path = Some(PathBuf::from(
-                    args.get(i).ok_or("--kernel requires a path")?,
-                ));
+                kernel_path =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        AppError::Cli("--kernel requires a path".to_owned())
+                    })?));
             }
             "--initrd" => {
                 i += 1;
-                initrd_path = Some(PathBuf::from(
-                    args.get(i).ok_or("--initrd requires a path")?,
-                ));
+                initrd_path =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        AppError::Cli("--initrd requires a path".to_owned())
+                    })?));
             }
             "--cmdline" => {
                 i += 1;
-                cmdline = args.get(i).ok_or("--cmdline requires a string")?.clone();
+                cmdline = args
+                    .get(i)
+                    .ok_or_else(|| AppError::Cli("--cmdline requires a string".to_owned()))?
+                    .clone();
             }
             "--cpus" => {
                 i += 1;
-                let raw = args.get(i).ok_or("--cpus requires a number (1..=8)")?;
-                vcpu_count = parse_cpus(raw)?;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| AppError::Cli("--cpus requires a number (1..=8)".to_owned()))?;
+                vcpu_count = parse_cpus(raw).map_err(AppError::Cli)?;
             }
             "--memory-mib" => {
                 i += 1;
                 memory_mib = args
                     .get(i)
-                    .ok_or("--memory-mib requires a number")?
+                    .ok_or_else(|| AppError::Cli("--memory-mib requires a number".to_owned()))?
                     .parse()
-                    .map_err(|e| format!("invalid --memory-mib: {e}"))?;
+                    .map_err(|e| AppError::Cli(format!("invalid --memory-mib: {e}")))?;
             }
             "--disk" => {
                 i += 1;
-                let spec = args.get(i).ok_or("--disk requires <path>[,ro]")?;
-                disks.push(DiskSpec::parse(spec)?);
+                let spec = args
+                    .get(i)
+                    .ok_or_else(|| AppError::Cli("--disk requires <path>[,ro]".to_owned()))?;
+                disks.push(DiskSpec::parse(spec).map_err(AppError::Cli)?);
+            }
+            "--cloud-init-user-data" => {
+                i += 1;
+                ci_user_data_path = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    AppError::Cli("--cloud-init-user-data requires a path".to_owned())
+                })?));
+            }
+            "--cloud-init-meta-data" => {
+                i += 1;
+                ci_meta_data_path = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    AppError::Cli("--cloud-init-meta-data requires a path".to_owned())
+                })?));
+            }
+            "--cloud-init-network-config" => {
+                i += 1;
+                ci_net_cfg_path = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    AppError::Cli("--cloud-init-network-config requires a path".to_owned())
+                })?));
+            }
+            "--net" => enable_net = true,
+            "--mac" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| AppError::Cli("--mac requires xx:xx:xx:xx:xx:xx".to_owned()))?;
+                guest_mac = parse_mac(raw).map_err(AppError::Cli)?;
+                enable_net = true;
+            }
+            "--port-forward" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    AppError::Cli(
+                        "--port-forward requires [127.0.0.1:]<host_port>:<guest_port>".to_owned(),
+                    )
+                })?;
+                port_forwards.push(PortForwardSpec::parse(raw).map_err(AppError::Cli)?);
+                enable_net = true;
             }
             "--no-rng" => enable_rng = false,
+            "--control" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    AppError::Cli(
+                        "--control requires 'stdio' or 'pipe:\\\\.\\pipe\\<name>'".to_owned(),
+                    )
+                })?;
+                control = Some(ControlSpec::parse(raw).map_err(AppError::Cli)?);
+            }
+            "--serial-log" => {
+                i += 1;
+                serial_log = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    AppError::Cli("--serial-log requires a path".to_owned())
+                })?));
+            }
+            "--quiet-serial" => quiet_serial = true,
             "--timeout-secs" => {
                 i += 1;
                 timeout_secs = Some(
                     args.get(i)
-                        .ok_or("--timeout-secs requires a number")?
+                        .ok_or_else(|| {
+                            AppError::Cli("--timeout-secs requires a number".to_owned())
+                        })?
                         .parse()
-                        .map_err(|e| format!("invalid --timeout-secs: {e}"))?,
+                        .map_err(|e| AppError::Cli(format!("invalid --timeout-secs: {e}")))?,
                 );
             }
             "--expect" => {
                 i += 1;
-                expect = Some(args.get(i).ok_or("--expect requires text")?.clone());
+                expect = Some(
+                    args.get(i)
+                        .ok_or_else(|| AppError::Cli("--expect requires text".to_owned()))?
+                        .clone(),
+                );
             }
             "--send" => {
                 i += 1;
-                pending_sends.push((None, args.get(i).ok_or("--send requires text")?.clone()));
+                pending_sends.push((
+                    None,
+                    args.get(i)
+                        .ok_or_else(|| AppError::Cli("--send requires text".to_owned()))?
+                        .clone(),
+                ));
             }
             "--send-after" => {
                 i += 1;
-                let spec = args
-                    .get(i)
-                    .ok_or("--send-after requires <pattern>=<text>")?;
-                let (pat, txt) = spec
-                    .split_once('=')
-                    .ok_or("--send-after must be formatted as <pattern>=<text>")?;
+                let spec = args.get(i).ok_or_else(|| {
+                    AppError::Cli("--send-after requires <pattern>=<text>".to_owned())
+                })?;
+                let (pat, txt) = spec.split_once('=').ok_or_else(|| {
+                    AppError::Cli("--send-after must be formatted as <pattern>=<text>".to_owned())
+                })?;
                 pending_sends.push((Some(pat.to_owned()), txt.to_owned()));
             }
             "--send-delay-ms" => {
                 i += 1;
                 send_delay_ms = args
                     .get(i)
-                    .ok_or("--send-delay-ms requires milliseconds")?
+                    .ok_or_else(|| {
+                        AppError::Cli("--send-delay-ms requires milliseconds".to_owned())
+                    })?
                     .parse()
-                    .map_err(|e| format!("invalid --send-delay-ms: {e}"))?;
+                    .map_err(|e| AppError::Cli(format!("invalid --send-delay-ms: {e}")))?;
             }
             "--non-interactive" => non_interactive = true,
             "--verbose" => verbose = true,
             "--help" | "-h" => {
                 print_usage();
-                return Ok(());
+                return Ok(ExitCode::from(EXIT_OK));
             }
-            other => return Err(format!("unknown option: {other}")),
+            other => return Err(AppError::Cli(format!("unknown option: {other}"))),
         }
         i += 1;
     }
 
-    let kernel_path = kernel_path.ok_or("--kernel is required")?;
-    let bzimage = fs::read(&kernel_path)
-        .map_err(|e| format!("failed to read kernel {}: {e}", kernel_path.display()))?;
-    let initrd = match initrd_path {
-        Some(p) => {
-            Some(fs::read(&p).map_err(|e| format!("failed to read initrd {}: {e}", p.display()))?)
-        }
-        None => None,
-    };
+    let kernel_path =
+        kernel_path.ok_or_else(|| AppError::Cli("--kernel is required".to_owned()))?;
 
     let mut scripted_inputs = Vec::with_capacity(pending_sends.len());
     for (pat, txt) in pending_sends {
         scripted_inputs.push(vm::ScriptedInput {
             after_expect: pat,
             delay: Duration::from_millis(send_delay_ms),
-            bytes: unescape_input(&txt)?,
+            bytes: unescape_input(&txt).map_err(AppError::Cli)?,
         });
     }
 
-    let interactive = !non_interactive && expect.is_none() && scripted_inputs.is_empty();
+    // Check WHP availability before loading large kernel/initrd blobs into memory.
+    whp::ensure_whp_available().map_err(AppError::WhpUnavailable)?;
+
+    let bzimage = fs::read(&kernel_path).map_err(|e| {
+        AppError::Runtime(format!(
+            "failed to read kernel {}: {e}",
+            kernel_path.display()
+        ))
+    })?;
+    let initrd = match initrd_path {
+        Some(p) => Some(fs::read(&p).map_err(|e| {
+            AppError::Runtime(format!("failed to read initrd {}: {e}", p.display()))
+        })?),
+        None => None,
+    };
+
+    let cloud_init_iso = if ci_user_data_path.is_some()
+        || ci_meta_data_path.is_some()
+        || ci_net_cfg_path.is_some()
+    {
+        let user_data = match ci_user_data_path {
+            Some(p) => fs::read(&p).map_err(|e| {
+                AppError::Runtime(format!(
+                    "failed to read --cloud-init-user-data {}: {e}",
+                    p.display()
+                ))
+            })?,
+            None => Vec::new(),
+        };
+        let meta_data = match ci_meta_data_path {
+            Some(p) => fs::read(&p).map_err(|e| {
+                AppError::Runtime(format!(
+                    "failed to read --cloud-init-meta-data {}: {e}",
+                    p.display()
+                ))
+            })?,
+            None => cloud_init::DEFAULT_META_DATA.as_bytes().to_vec(),
+        };
+        let network_config = match ci_net_cfg_path {
+            Some(p) => Some(fs::read(&p).map_err(|e| {
+                AppError::Runtime(format!(
+                    "failed to read --cloud-init-network-config {}: {e}",
+                    p.display()
+                ))
+            })?),
+            None => None,
+        };
+        Some(
+            cloud_init::build_nocloud_seed(&user_data, &meta_data, network_config.as_deref())
+                .map_err(AppError::Runtime)?,
+        )
+    } else {
+        None
+    };
+
+    let net_cfg = if enable_net {
+        Some(NetConfig {
+            guest_mac,
+            port_forwards,
+        })
+    } else {
+        None
+    };
+
+    let stdio_control = matches!(control, Some(ControlSpec::Stdio));
+    let interactive = !non_interactive
+        && !quiet_serial
+        && !stdio_control
+        && expect.is_none()
+        && scripted_inputs.is_empty();
     let report = vm::run_linux_vm(vm::LinuxVmConfig {
         bzimage,
         initrd,
@@ -219,13 +415,19 @@ fn run_boot_cli(args: &[String]) -> Result<(), String> {
         memory_mib,
         vcpu_count,
         disks,
+        cloud_init_iso,
+        net: net_cfg,
         enable_rng,
+        control,
+        serial_log,
+        quiet_serial,
         timeout: timeout_secs.map(Duration::from_secs),
         expect: expect.clone(),
         scripted_inputs,
         interactive,
         verbose,
-    })?;
+    })
+    .map_err(AppError::Runtime)?;
 
     eprintln!(
         "\n[reims-vmm] stopped: reason={:?} elapsed={:.2}s vm_exits={} serial_bytes={}",
@@ -236,25 +438,38 @@ fn run_boot_cli(args: &[String]) -> Result<(), String> {
     );
 
     if expect.is_some() && report.reason != vm::VmExitReason::ExpectedMatched {
-        return Err(format!(
+        return Err(AppError::Runtime(format!(
             "expected pattern not observed before exit ({:?})",
             report.reason
-        ));
+        )));
     }
-    Ok(())
+
+    let code = match report.reason {
+        vm::VmExitReason::Reboot => EXIT_REBOOT,
+        vm::VmExitReason::PowerOff
+        | vm::VmExitReason::ExpectedMatched
+        | vm::VmExitReason::UserEscape
+        | vm::VmExitReason::ForceStop
+        | vm::VmExitReason::Halted
+        | vm::VmExitReason::Timeout => EXIT_OK,
+    };
+    Ok(ExitCode::from(code))
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    let result: Result<(), String> = match args.first().map(String::as_str) {
+    let result: Result<ExitCode, AppError> = match args.first().map(String::as_str) {
         None | Some("probe") => {
             #[cfg(all(windows, target_arch = "x86_64"))]
             {
-                whp::probe()
+                whp::ensure_whp_available()
+                    .map_err(AppError::WhpUnavailable)
+                    .and_then(|()| whp::probe().map_err(AppError::Runtime))
+                    .map(|()| ExitCode::from(EXIT_OK))
             }
             #[cfg(not(all(windows, target_arch = "x86_64")))]
             {
-                Err("requires Windows x64".to_owned())
+                Err(AppError::WhpUnavailable("requires Windows x64".to_owned()))
             }
         }
         Some("boot") => {
@@ -264,24 +479,24 @@ fn main() -> ExitCode {
             }
             #[cfg(not(all(windows, target_arch = "x86_64")))]
             {
-                Err("requires Windows x64".to_owned())
+                Err(AppError::WhpUnavailable("requires Windows x64".to_owned()))
             }
         }
         Some("--help" | "-h" | "help") => {
             print_usage();
-            Ok(())
+            Ok(ExitCode::from(EXIT_OK))
         }
         Some(other) => {
             print_usage();
-            Err(format!("unknown command: {other}"))
+            Err(AppError::Cli(format!("unknown command: {other}")))
         }
     };
 
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(e) => {
-            eprintln!("FAIL reims-vmm: {e}");
-            ExitCode::FAILURE
+            eprintln!("FAIL reims-vmm: {}", e.message());
+            e.exit_code()
         }
     }
 }

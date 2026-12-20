@@ -30,7 +30,7 @@ pub enum GuestAction {
 
 struct VirtioMmioSlot {
     layout: VirtioSlotLayout,
-    transport: Mutex<VirtioMmioTransport>,
+    transport: Arc<Mutex<VirtioMmioTransport>>,
 }
 
 pub struct DeviceBus {
@@ -56,22 +56,28 @@ impl DeviceBus {
         }
     }
 
-    /// Attaches a VirtIO device at a pre-computed MMIO slot layout.
+    /// Attaches a VirtIO device at a pre-computed MMIO slot layout and returns a shared handle
+    /// to its transport (used by async-RX devices such as `virtio-net`).
     pub fn add_virtio_device(
         &mut self,
         layout: VirtioSlotLayout,
         device: Box<dyn VirtioDevice>,
         mem: Arc<GuestRam>,
-    ) {
-        let transport = VirtioMmioTransport::new(device, mem, Arc::clone(&self.ioapic), layout.gsi);
+    ) -> Arc<Mutex<VirtioMmioTransport>> {
+        let transport = Arc::new(Mutex::new(VirtioMmioTransport::new(
+            device,
+            mem,
+            Arc::clone(&self.ioapic),
+            layout.gsi,
+        )));
         self.virtio_slots.push(VirtioMmioSlot {
             layout,
-            transport: Mutex::new(transport),
+            transport: Arc::clone(&transport),
         });
+        transport
     }
 
     /// Triggers the ACPI fixed-hardware Power Button event and drives ACPI SCI (GSI 9).
-    #[allow(dead_code)]
     pub fn press_power_button(&self) {
         let sci_high = self.acpi_pm.lock().unwrap().press_power_button();
         self.ioapic

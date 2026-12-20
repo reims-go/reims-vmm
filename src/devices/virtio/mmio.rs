@@ -229,6 +229,13 @@ impl VirtioMmioTransport {
                         }
                     }
                     self.status = next_status;
+                    if (self.status & STATUS_DRIVER_OK) != 0 && (self.status & STATUS_FAILED) == 0 {
+                        for qi in 0..self.queues.len() {
+                            if self.device.is_rx_queue(qi) {
+                                self.drain_rx_queue(qi);
+                            }
+                        }
+                    }
                 }
             }
             REG_QUEUE_NOTIFY => {
@@ -240,6 +247,10 @@ impl VirtioMmioTransport {
 
     fn handle_queue_notify(&mut self, queue_idx: usize) {
         if (self.status & STATUS_DRIVER_OK) == 0 || (self.status & STATUS_FAILED) != 0 {
+            return;
+        }
+        if self.device.is_rx_queue(queue_idx) {
+            self.drain_rx_queue(queue_idx);
             return;
         }
         let Some(q) = self.queues.get_mut(queue_idx) else {
@@ -257,9 +268,54 @@ impl VirtioMmioTransport {
             }
         }
 
-        if produced_any && q.should_notify(&self.mem) {
+        if produced_any {
             self.interrupt_status |= INT_USED_RING;
-            self.ioapic.lock().unwrap().assert_irq(self.gsi);
+            if q.should_notify(&self.mem) {
+                self.ioapic.lock().unwrap().assert_irq(self.gsi);
+            }
+        }
+    }
+
+    /// Delivers queued host-to-guest payloads on an async RX virtqueue (e.g. `virtio-net` queue 0)
+    /// into guest-posted available descriptors and raises the device's IOAPIC IRQ.
+    ///
+    /// If no RX descriptor is currently available in the guest ring, remaining payloads stay
+    /// buffered in the device and are drained automatically on the next guest RX kick.
+    pub fn drain_rx_queue(&mut self, queue_idx: usize) {
+        if (self.status & STATUS_DRIVER_OK) == 0 || (self.status & STATUS_FAILED) != 0 {
+            return;
+        }
+        let Some(q) = self.queues.get_mut(queue_idx) else {
+            return;
+        };
+        if !q.is_valid() {
+            return;
+        }
+
+        let mut produced_any = false;
+        while self.device.has_pending_rx(queue_idx) {
+            let Some((head, chain)) = q.pop_chain(&self.mem) else {
+                break;
+            };
+            let Some(payload) = self.device.pop_pending_rx(queue_idx) else {
+                // Should not happen since we checked `has_pending_rx`, return zero-len buffer safely.
+                let _ = q.add_used(&self.mem, head, 0);
+                produced_any = true;
+                break;
+            };
+            let written = self
+                .device
+                .write_rx_chain(queue_idx, &payload, &chain, &self.mem);
+            if q.add_used(&self.mem, head, written).is_ok() {
+                produced_any = true;
+            }
+        }
+
+        if produced_any {
+            self.interrupt_status |= INT_USED_RING;
+            if q.should_notify(&self.mem) {
+                self.ioapic.lock().unwrap().assert_irq(self.gsi);
+            }
         }
     }
 }

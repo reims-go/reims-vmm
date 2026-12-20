@@ -1,7 +1,7 @@
-//! VirtIO block device (`virtio-blk`, Device ID 2) backed by a RAW host file.
+//! VirtIO block device (`virtio-blk`, Device ID 2) backed by a RAW host file or in-memory image.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::devices::virtio::queue::Descriptor;
@@ -60,9 +60,65 @@ impl DiskSpec {
     }
 }
 
-/// VirtIO-blk device backed by a host RAW disk file.
+/// Backing storage abstraction for `VirtioBlk` (host file or in-memory read-only image).
+trait BlockBackend: Send {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()>;
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()>;
+    fn sync_all(&mut self) -> io::Result<()>;
+}
+
+impl BlockBackend for File {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        self.seek(SeekFrom::Start(offset))?;
+        self.read_exact(buf)
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        self.seek(SeekFrom::Start(offset))?;
+        self.write_all(buf)
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        File::sync_all(self)
+    }
+}
+
+struct MemoryBlockBackend {
+    data: Vec<u8>,
+}
+
+impl BlockBackend for MemoryBlockBackend {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let start = usize::try_from(offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "range overflow"))?;
+        if end > self.data.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "read beyond memory disk capacity",
+            ));
+        }
+        buf.copy_from_slice(&self.data[start..end]);
+        Ok(())
+    }
+
+    fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "in-memory block device is read-only",
+        ))
+    }
+
+    fn sync_all(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// VirtIO-blk device backed by a host RAW disk file or in-memory read-only image.
 pub struct VirtioBlk {
-    file: File,
+    backend: Box<dyn BlockBackend>,
     capacity_sectors: u64,
     read_only: bool,
     device_id_bytes: [u8; VIRTIO_BLK_ID_BYTES],
@@ -71,6 +127,41 @@ pub struct VirtioBlk {
 }
 
 impl VirtioBlk {
+    fn from_backend(
+        backend: Box<dyn BlockBackend>,
+        byte_len: u64,
+        read_only: bool,
+        id_str: &str,
+        label: &str,
+    ) -> Result<Self, String> {
+        if byte_len < SECTOR_SIZE || !byte_len.is_multiple_of(SECTOR_SIZE) {
+            return Err(format!(
+                "disk {label} size ({byte_len} bytes) must be a non-zero multiple of {SECTOR_SIZE} bytes"
+            ));
+        }
+
+        let capacity_sectors = byte_len / SECTOR_SIZE;
+        let mut config = [0u8; 24];
+        config[0..8].copy_from_slice(&capacity_sectors.to_le_bytes());
+        config[8..12].copy_from_slice(&SIZE_MAX.to_le_bytes());
+        config[12..16].copy_from_slice(&SEG_MAX.to_le_bytes());
+        // 16..20: geometry = 0
+        config[20..24].copy_from_slice(&(SECTOR_SIZE as u32).to_le_bytes());
+
+        let mut device_id_bytes = [0u8; VIRTIO_BLK_ID_BYTES];
+        let copy_len = id_str.len().min(VIRTIO_BLK_ID_BYTES);
+        device_id_bytes[..copy_len].copy_from_slice(&id_str.as_bytes()[..copy_len]);
+
+        Ok(Self {
+            backend,
+            capacity_sectors,
+            read_only,
+            device_id_bytes,
+            config,
+            scratch: Vec::new(),
+        })
+    }
+
     pub fn open(path: &Path, read_only: bool, disk_index: usize) -> Result<Self, String> {
         let mut opts = OpenOptions::new();
         opts.read(true).write(!read_only);
@@ -93,34 +184,27 @@ impl VirtioBlk {
             .metadata()
             .map_err(|e| format!("failed to stat disk {}: {e}", path.display()))?
             .len();
-        if file_len < SECTOR_SIZE || (file_len % SECTOR_SIZE) != 0 {
-            return Err(format!(
-                "disk {} size ({file_len} bytes) must be a non-zero multiple of {SECTOR_SIZE} bytes",
-                path.display()
-            ));
-        }
-
-        let capacity_sectors = file_len / SECTOR_SIZE;
-        let mut config = [0u8; 24];
-        config[0..8].copy_from_slice(&capacity_sectors.to_le_bytes());
-        config[8..12].copy_from_slice(&SIZE_MAX.to_le_bytes());
-        config[12..16].copy_from_slice(&SEG_MAX.to_le_bytes());
-        // 16..20: geometry = 0
-        config[20..24].copy_from_slice(&(SECTOR_SIZE as u32).to_le_bytes());
-
-        let mut device_id_bytes = [0u8; VIRTIO_BLK_ID_BYTES];
         let id_str = format!("reims-blk-{disk_index}");
-        let copy_len = id_str.len().min(VIRTIO_BLK_ID_BYTES);
-        device_id_bytes[..copy_len].copy_from_slice(&id_str.as_bytes()[..copy_len]);
-
-        Ok(Self {
-            file,
-            capacity_sectors,
+        Self::from_backend(
+            Box::new(file),
+            file_len,
             read_only,
-            device_id_bytes,
-            config,
-            scratch: Vec::new(),
-        })
+            &id_str,
+            &path.display().to_string(),
+        )
+    }
+
+    /// Creates a read-only `VirtioBlk` backed by an in-memory sector-aligned buffer
+    /// (used for NoCloud `CIDATA` ISO-9660 seed images).
+    pub fn from_bytes(data: Vec<u8>, label: &str) -> Result<Self, String> {
+        let byte_len = data.len() as u64;
+        Self::from_backend(
+            Box::new(MemoryBlockBackend { data }),
+            byte_len,
+            true,
+            label,
+            label,
+        )
     }
 
     pub fn capacity_sectors(&self) -> u64 {
@@ -137,7 +221,7 @@ impl VirtioBlk {
         data_slices: &[(u64, u32)],
         mem: &GuestRam,
     ) -> (u8, u32) {
-        let Some(file_off) = sector.checked_mul(SECTOR_SIZE) else {
+        let Some(mut file_off) = sector.checked_mul(SECTOR_SIZE) else {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
         let total_len: u64 = data_slices.iter().map(|&(_, l)| u64::from(l)).sum();
@@ -145,9 +229,6 @@ impl VirtioBlk {
             return (VIRTIO_BLK_S_IOERR, 0);
         };
         if end_off > self.capacity_bytes() {
-            return (VIRTIO_BLK_S_IOERR, 0);
-        }
-        if self.file.seek(SeekFrom::Start(file_off)).is_err() {
             return (VIRTIO_BLK_S_IOERR, 0);
         }
 
@@ -160,12 +241,17 @@ impl VirtioBlk {
             if self.scratch.len() < n {
                 self.scratch.resize(n, 0);
             }
-            if self.file.read_exact(&mut self.scratch[..n]).is_err() {
+            if self
+                .backend
+                .read_at(file_off, &mut self.scratch[..n])
+                .is_err()
+            {
                 return (VIRTIO_BLK_S_IOERR, written_total);
             }
             if mem.write_gpa(gpa, &self.scratch[..n]).is_err() {
                 return (VIRTIO_BLK_S_IOERR, written_total);
             }
+            file_off += u64::from(len);
             written_total = written_total.saturating_add(len);
         }
         (VIRTIO_BLK_S_OK, written_total)
@@ -175,7 +261,7 @@ impl VirtioBlk {
         if self.read_only {
             return VIRTIO_BLK_S_UNSUPP;
         }
-        let Some(file_off) = sector.checked_mul(SECTOR_SIZE) else {
+        let Some(mut file_off) = sector.checked_mul(SECTOR_SIZE) else {
             return VIRTIO_BLK_S_IOERR;
         };
         let total_len: u64 = data_slices.iter().map(|&(_, l)| u64::from(l)).sum();
@@ -183,9 +269,6 @@ impl VirtioBlk {
             return VIRTIO_BLK_S_IOERR;
         };
         if end_off > self.capacity_bytes() {
-            return VIRTIO_BLK_S_IOERR;
-        }
-        if self.file.seek(SeekFrom::Start(file_off)).is_err() {
             return VIRTIO_BLK_S_IOERR;
         }
 
@@ -200,9 +283,10 @@ impl VirtioBlk {
             if mem.read_gpa(gpa, &mut self.scratch[..n]).is_err() {
                 return VIRTIO_BLK_S_IOERR;
             }
-            if self.file.write_all(&self.scratch[..n]).is_err() {
+            if self.backend.write_at(file_off, &self.scratch[..n]).is_err() {
                 return VIRTIO_BLK_S_IOERR;
             }
+            file_off += u64::from(len);
         }
         VIRTIO_BLK_S_OK
     }
@@ -320,7 +404,7 @@ impl VirtioDevice for VirtioBlk {
             VIRTIO_BLK_T_OUT => (self.handle_write_req(sector, &readable_data, mem), 0),
             VIRTIO_BLK_T_FLUSH => {
                 // `sync_all` invokes FlushFileBuffers on Windows.
-                let st = if self.read_only || self.file.sync_all().is_ok() {
+                let st = if self.read_only || self.backend.sync_all().is_ok() {
                     VIRTIO_BLK_S_OK
                 } else {
                     VIRTIO_BLK_S_IOERR
@@ -524,5 +608,61 @@ mod tests {
         drop(blk_ro);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn in_memory_cidata_block_device_reads_and_rejects_writes() {
+        let mut img = vec![0u8; 2048];
+        img[0..6].copy_from_slice(b"CIDATA");
+        let mem = GuestMemory::new(64 * 1024).unwrap().into_ram();
+        let mut blk = VirtioBlk::from_bytes(img, "cidata").unwrap();
+        assert_eq!(blk.capacity_sectors(), 4);
+        assert_ne!(blk.device_features() & VIRTIO_BLK_F_RO, 0);
+
+        make_req_header(&mem, 0x1000, VIRTIO_BLK_T_IN, 0);
+        let read_chain = [
+            Descriptor {
+                addr: 0x1000,
+                len: 16,
+                is_write: false,
+            },
+            Descriptor {
+                addr: 0x4000,
+                len: 512,
+                is_write: true,
+            },
+            Descriptor {
+                addr: 0x3000,
+                len: 1,
+                is_write: true,
+            },
+        ];
+        assert_eq!(blk.process_chain(0, &read_chain, &mem), 513);
+        let mut got = [0u8; 6];
+        mem.read_gpa(0x4000, &mut got).unwrap();
+        assert_eq!(&got, b"CIDATA");
+
+        make_req_header(&mem, 0x1000, VIRTIO_BLK_T_OUT, 0);
+        let write_chain = [
+            Descriptor {
+                addr: 0x1000,
+                len: 16,
+                is_write: false,
+            },
+            Descriptor {
+                addr: 0x4000,
+                len: 512,
+                is_write: false,
+            },
+            Descriptor {
+                addr: 0x3000,
+                len: 1,
+                is_write: true,
+            },
+        ];
+        assert_eq!(blk.process_chain(0, &write_chain, &mem), 1);
+        let mut status = [0xFFu8; 1];
+        mem.read_gpa(0x3000, &mut status).unwrap();
+        assert_eq!(status[0], VIRTIO_BLK_S_UNSUPP);
     }
 }

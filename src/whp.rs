@@ -235,9 +235,10 @@ fn profile(xapic: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub fn probe() -> Result<(), String> {
+/// Verifies that the Windows Hypervisor Platform (WHP) is enabled and available.
+pub fn ensure_whp_available() -> Result<(), String> {
     let mut present = 0i32;
-    let mut written = 0;
+    let mut written = 0u32;
     // SAFETY: HypervisorPresent returns a Windows BOOL in the caller's buffer.
     check("hypervisor capability", unsafe {
         WHvGetCapability(
@@ -248,8 +249,14 @@ pub fn probe() -> Result<(), String> {
         )
     })?;
     if present == 0 || written != 4 {
-        return Err("hypervisor unavailable".to_owned());
+        return Err("Windows Hypervisor Platform hypervisor unavailable".to_owned());
     }
+    Ok(())
+}
+
+pub fn probe() -> Result<(), String> {
+    ensure_whp_available()?;
+    let mut written = 0u32;
     profile(false)?;
     let mut bits = 0u64;
     // SAFETY: WHV_CAPABILITY_FEATURES is a 64-bit feature mask.

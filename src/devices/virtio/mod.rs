@@ -1,7 +1,8 @@
-//! VirtIO 1.1+ MMIO v2 transport and devices (`virtio-blk`, `virtio-rng`).
+//! VirtIO 1.1+ MMIO v2 transport and devices (`virtio-net`, `virtio-blk`, `virtio-rng`).
 
 pub mod blk;
 pub mod mmio;
+pub mod net;
 pub mod queue;
 pub mod rng;
 
@@ -21,11 +22,12 @@ pub const VIRTIO_MMIO_SAFE_GSIS: &[u8] = &[5, 6, 7, 10, 11, 12, 13, 14, 15];
 pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 
 /// Device IDs from VirtIO specification section 5.
+pub const VIRTIO_ID_NET: u32 = 1;
 pub const VIRTIO_ID_BLOCK: u32 = 2;
 pub const VIRTIO_ID_RNG: u32 = 4;
 
 /// Transport-independent backend interface implemented by concrete VirtIO devices
-/// (`virtio-blk`, `virtio-rng`, ...), reusable across MMIO and future PCI transports.
+/// (`virtio-net`, `virtio-blk`, `virtio-rng`, ...), reusable across MMIO and future PCI transports.
 pub trait VirtioDevice: Send {
     fn device_id(&self) -> u32;
     fn device_features(&self) -> u64;
@@ -35,6 +37,30 @@ pub trait VirtioDevice: Send {
     /// Processes one popped descriptor chain on `queue_idx`, returning the total number of bytes
     /// written into device-writable descriptors.
     fn process_chain(&mut self, queue_idx: usize, chain: &[Descriptor], mem: &GuestRam) -> u32;
+    /// Returns `true` if `queue_idx` is a device-to-driver RX queue whose descriptors must remain
+    /// parked in the available ring until host data arrives (e.g. `virtio-net` queue 0).
+    fn is_rx_queue(&self, _queue_idx: usize) -> bool {
+        false
+    }
+    /// Returns `true` if at least one host-to-guest payload is queued for delivery on `queue_idx`.
+    fn has_pending_rx(&self, _queue_idx: usize) -> bool {
+        false
+    }
+    /// Pops the next host-to-guest payload ready for delivery into a popped RX descriptor chain.
+    fn pop_pending_rx(&mut self, _queue_idx: usize) -> Option<Vec<u8>> {
+        None
+    }
+    /// Writes a host-to-guest payload into the writable descriptors of `chain` and returns the
+    /// total number of bytes written (including any VirtIO device header).
+    fn write_rx_chain(
+        &mut self,
+        _queue_idx: usize,
+        _payload: &[u8],
+        _chain: &[Descriptor],
+        _mem: &GuestRam,
+    ) -> u32 {
+        0
+    }
     fn reset(&mut self);
 }
 

@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::fs::OpenOptions;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,13 +21,19 @@ use windows_sys::Win32::System::Hypervisor::*;
 use crate::boot::{
     BootLayout, CODE64_SELECTOR, DATA_SELECTOR, HIGH_RAM_START, MMIO_HOLE_START, load_linux,
 };
+use crate::control::{
+    self, ControlHandler, ControlSpec, NamedPipeServer, NamedPipeStopper, SharedNamedPipeServer,
+    StatusSnapshot,
+};
 use crate::devices::ioapic::IoApic;
 use crate::devices::serial::{COM1_IRQ, Serial16550};
 use crate::devices::virtio::blk::{DiskSpec, VirtioBlk};
+use crate::devices::virtio::net::{VirtioNet, VirtioNetRxDeliverer};
 use crate::devices::virtio::rng::VirtioRng;
 use crate::devices::virtio::{VirtioDevice, VirtioSlotLayout};
 use crate::devices::{DeviceBus, GuestAction};
 use crate::memory::{GuestMemory, GuestRam};
+use crate::net::{BoundPortForward, NetConfig, PreparedNetStack};
 
 /// Maximum supported virtual CPUs.
 pub const MAX_VCPUS: u8 = 8;
@@ -42,6 +50,21 @@ pub enum VmExitReason {
     UserEscape,
     Timeout,
     ExpectedMatched,
+    ForceStop,
+}
+
+impl VmExitReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PowerOff => "poweroff",
+            Self::Reboot => "reboot",
+            Self::Halted => "halted",
+            Self::UserEscape => "escape",
+            Self::Timeout => "timeout",
+            Self::ExpectedMatched => "expected",
+            Self::ForceStop => "force",
+        }
+    }
 }
 
 /// Scripted input action: wait `delay`, then inject `bytes` into COM1 RX.
@@ -60,7 +83,12 @@ pub struct LinuxVmConfig {
     pub memory_mib: usize,
     pub vcpu_count: u8,
     pub disks: Vec<DiskSpec>,
+    pub cloud_init_iso: Option<Vec<u8>>,
+    pub net: Option<NetConfig>,
     pub enable_rng: bool,
+    pub control: Option<ControlSpec>,
+    pub serial_log: Option<PathBuf>,
+    pub quiet_serial: bool,
     pub timeout: Option<Duration>,
     pub expect: Option<String>,
     pub scripted_inputs: Vec<ScriptedInput>,
@@ -472,11 +500,12 @@ impl Drop for WhpPartition {
     }
 }
 
-/// Shared cross-thread coordination for stopping and canceling vCPUs.
+/// Shared cross-thread coordination for stopping and canceling vCPUs, networking, and control plane.
 struct VmControl {
     partition: WHV_PARTITION_HANDLE,
     vcpu_count: u32,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
+    pipe_stopper: Option<NamedPipeStopper>,
     active_vcpus: AtomicU32,
     halted_vcpus: AtomicU32,
     exit_reason: Mutex<Option<VmExitReason>>,
@@ -484,11 +513,16 @@ struct VmControl {
 }
 
 impl VmControl {
-    fn new(partition: WHV_PARTITION_HANDLE, vcpu_count: u32) -> Self {
+    fn new(
+        partition: WHV_PARTITION_HANDLE,
+        vcpu_count: u32,
+        pipe_stopper: Option<NamedPipeStopper>,
+    ) -> Self {
         Self {
             partition,
             vcpu_count,
-            stop: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
+            pipe_stopper,
             active_vcpus: AtomicU32::new(vcpu_count),
             halted_vcpus: AtomicU32::new(0),
             exit_reason: Mutex::new(None),
@@ -496,19 +530,37 @@ impl VmControl {
         }
     }
 
+    fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
     fn is_stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
     }
 
+    fn reason_str(&self) -> Option<&'static str> {
+        self.exit_reason
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(VmExitReason::as_str)
+    }
+
     fn request_stop(&self, reason: VmExitReason) {
-        if !self.stop.swap(true, Ordering::SeqCst) {
-            *self.exit_reason.lock().unwrap() = Some(reason);
+        {
+            let mut guard = self.exit_reason.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(reason);
+            }
         }
         self.cancel_all_once();
     }
 
     fn cancel_all_once(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        if let Some(stopper) = self.pipe_stopper {
+            stopper.signal();
+        }
         for vp in 0..self.vcpu_count {
             // SAFETY: WHP allows cross-thread cancellation while the partition is live.
             unsafe {
@@ -530,6 +582,70 @@ impl VmControl {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        if let Some(stopper) = self.pipe_stopper {
+            stopper.signal();
+        }
+    }
+}
+
+/// Live VM control-plane handler bridging JSON-lines RPC commands to the running VM.
+struct VmControlHandler {
+    ctrl: Arc<VmControl>,
+    bus: Arc<DeviceBus>,
+    serial: Arc<Mutex<Serial16550>>,
+    ioapic: Arc<Mutex<IoApic>>,
+    start: Instant,
+    vcpu_count: u8,
+    memory_mib: usize,
+    forwards: Vec<BoundPortForward>,
+}
+
+impl ControlHandler for VmControlHandler {
+    fn status(&self) -> StatusSnapshot {
+        StatusSnapshot {
+            state: if self.ctrl.is_stopped() {
+                "stopped"
+            } else {
+                "running"
+            },
+            cpus: self.vcpu_count,
+            memory_mib: self.memory_mib,
+            elapsed_ms: u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            vm_exits: self.ctrl.exit_count.load(Ordering::Relaxed),
+            forwards: self.forwards.clone(),
+        }
+    }
+
+    fn forwards(&self) -> Vec<BoundPortForward> {
+        self.forwards.clone()
+    }
+
+    fn shutdown_acpi(&self) {
+        self.bus.press_power_button();
+    }
+
+    fn shutdown_force(&self) {
+        self.ctrl.request_stop(VmExitReason::ForceStop);
+    }
+
+    fn serial_write(&self, data: &[u8]) {
+        // Pace large payloads in 64-byte chunks so Linux 8250 RX FIFO never overruns.
+        for (idx, chunk) in data.chunks(64).enumerate() {
+            if self.ctrl.is_stopped() {
+                break;
+            }
+            if idx > 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let raise = self.serial.lock().unwrap().enqueue_rx(chunk);
+            if raise {
+                self.ioapic.lock().unwrap().assert_irq(COM1_IRQ);
+            }
+        }
+    }
+
+    fn stop_reason(&self) -> Option<&'static str> {
+        self.ctrl.reason_str()
     }
 }
 
@@ -844,6 +960,10 @@ fn run_vcpu_loop(
             break Err(format!("vCPU {vp_index}: {e}"));
         }
         local_exits += 1;
+        if local_exits >= 64 {
+            ctrl.exit_count.fetch_add(local_exits, Ordering::Relaxed);
+            local_exits = 0;
+        }
 
         #[allow(non_upper_case_globals)]
         match exit_ctx.ExitReason {
@@ -1048,7 +1168,8 @@ impl Drop for ConsoleGuard {
     }
 }
 
-/// Boots a Linux kernel + optional initrd on WHP with SMP and VirtIO-MMIO devices.
+/// Boots a Linux kernel + optional initrd on WHP with SMP, VirtIO-MMIO devices,
+/// optional user-mode networking, and optional Control Plane RPC v1.
 pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
     if !(1..=MAX_VCPUS).contains(&config.vcpu_count) {
         return Err(format!(
@@ -1056,6 +1177,46 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
             config.vcpu_count
         ));
     }
+
+    // Open optional serial log file early so invalid paths fail before WHP setup.
+    let mut serial_log_file = match config.serial_log {
+        Some(ref path) => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create serial-log directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            let f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| format!("failed to open serial-log {}: {e}", path.display()))?;
+            Some(f)
+        }
+        None => None,
+    };
+
+    // Create Named Pipe server early so it exists before `ready` is emitted.
+    let named_pipe_server: Option<SharedNamedPipeServer> = match config.control {
+        Some(ControlSpec::NamedPipe(ref pipe_path)) => {
+            Some(Arc::new(NamedPipeServer::create(pipe_path)?))
+        }
+        _ => None,
+    };
+
+    // Bind port-forward listeners early so ephemeral ports are known for `ready`.
+    let prepared_net = match config.net {
+        Some(ref net_cfg) => Some(PreparedNetStack::bind(net_cfg)?),
+        None => None,
+    };
+    let bound_forwards: Vec<BoundPortForward> = prepared_net
+        .as_ref()
+        .map_or_else(Vec::new, |p| p.bound_forwards.clone());
 
     // Prepare VirtIO devices first so we validate disk paths and emit ACPI DSDT `LNRO0005`
     // descriptors before sealing guest memory.
@@ -1075,6 +1236,44 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         }
         virtio_pending.push((slot, Box::new(blk)));
     }
+    if let Some(cidata_iso) = config.cloud_init_iso {
+        let blk = VirtioBlk::from_bytes(cidata_iso, "cidata")?;
+        let slot = VirtioSlotLayout::for_slot(virtio_pending.len())?;
+        if config.verbose {
+            eprintln!(
+                "[reims-vmm] virtio-blk[cidata]: ISO-9660 CIDATA (ro, {} sectors) @ {:#x} GSI {}",
+                blk.capacity_sectors(),
+                slot.base_gpa,
+                slot.gsi
+            );
+        }
+        virtio_pending.push((slot, Box::new(blk)));
+    }
+
+    let mut net_slot_index: Option<usize> = None;
+    let mut net_runtime = None;
+    if let (Some(net_cfg), Some(prepared)) = (&config.net, prepared_net) {
+        let (net_dev, tx_rx, rx_pending) = VirtioNet::new(net_cfg.guest_mac);
+        let slot = VirtioSlotLayout::for_slot(virtio_pending.len())?;
+        if config.verbose {
+            eprintln!(
+                "[reims-vmm] virtio-net: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} forwards={} @ {:#x} GSI {}",
+                net_cfg.guest_mac[0],
+                net_cfg.guest_mac[1],
+                net_cfg.guest_mac[2],
+                net_cfg.guest_mac[3],
+                net_cfg.guest_mac[4],
+                net_cfg.guest_mac[5],
+                bound_forwards.len(),
+                slot.base_gpa,
+                slot.gsi
+            );
+        }
+        net_slot_index = Some(virtio_pending.len());
+        virtio_pending.push((slot, Box::new(net_dev)));
+        net_runtime = Some((prepared, tx_rx, rx_pending));
+    }
+
     if config.enable_rng {
         let slot = VirtioSlotLayout::for_slot(virtio_pending.len())?;
         if config.verbose {
@@ -1125,9 +1324,11 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
     partition.setup(Arc::clone(&ram), &layout, config.vcpu_count)?;
 
     let partition_handle = partition.handle;
+    let pipe_stopper = named_pipe_server.as_ref().map(|s| s.stopper());
     let ctrl = Arc::new(VmControl::new(
         partition_handle,
         u32::from(config.vcpu_count),
+        pipe_stopper,
     ));
     let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
     let expect_pattern = config.expect.clone();
@@ -1136,11 +1337,19 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         .map_or(0, |p| (p.len() * 4).max(4096));
     let mut expect_window = Vec::<u8>::with_capacity(expect_window_cap);
 
+    let stdio_control = matches!(config.control, Some(ControlSpec::Stdio));
+    let print_serial_stdout = !config.quiet_serial && !stdio_control;
+
     let captured_tx = Arc::clone(&captured);
     let ctrl_tx = Arc::clone(&ctrl);
     let serial = Arc::new(Mutex::new(Serial16550::new(Box::new(move |bytes| {
-        let _ = io::stdout().write_all(bytes);
-        let _ = io::stdout().flush();
+        if print_serial_stdout {
+            let _ = io::stdout().write_all(bytes);
+            let _ = io::stdout().flush();
+        }
+        if let Some(ref mut f) = serial_log_file {
+            let _ = f.write_all(bytes);
+        }
 
         {
             let mut buf = captured_tx.lock().unwrap();
@@ -1172,12 +1381,17 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
     ))));
 
     let mut bus = DeviceBus::new(Arc::clone(&serial), Arc::clone(&ioapic));
-    for (slot, dev) in virtio_pending {
-        bus.add_virtio_device(slot, dev, Arc::clone(&ram));
+    let mut net_transport = None;
+    for (idx, (slot, dev)) in virtio_pending.into_iter().enumerate() {
+        let transport = bus.add_virtio_device(slot, dev, Arc::clone(&ram));
+        if net_slot_index == Some(idx) {
+            net_transport = Some(transport);
+        }
     }
     let bus = Arc::new(bus);
 
-    let console_guard = if config.interactive {
+    let interactive = config.interactive && !stdio_control;
+    let console_guard = if interactive {
         eprintln!("[reims-vmm] Interactive serial console attached (press Ctrl+] to exit).");
         Some(ConsoleGuard::enter_raw())
     } else {
@@ -1186,6 +1400,25 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
 
     let start = Instant::now();
     let seen_msrs = Mutex::new(HashSet::<u32>::new());
+
+    let control_handler = Arc::new(VmControlHandler {
+        ctrl: Arc::clone(&ctrl),
+        bus: Arc::clone(&bus),
+        serial: Arc::clone(&serial),
+        ioapic: Arc::clone(&ioapic),
+        start,
+        vcpu_count: config.vcpu_count,
+        memory_mib: config.memory_mib,
+        forwards: bound_forwards.clone(),
+    });
+
+    // Emit initial `ready` event on the first line of stdout whenever `--control` is enabled.
+    if config.control.is_some() {
+        control::emit_stdout_line(&control::format_ready_event(
+            std::process::id(),
+            &bound_forwards,
+        ));
+    }
 
     // Run all vCPU and helper threads inside `std::thread::scope` so every thread terminates
     // cleanly before `partition` is closed/dropped.
@@ -1312,7 +1545,33 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
             });
         }
 
-        // 4. Spawn all vCPUs `0..vcpu_count`: APs start in WHP `StartupSuspend` and wake on
+        // 4. User-mode networking worker thread (if `--net` / `--port-forward` enabled).
+        if let (Some((prepared, tx_rx, rx_pending)), Some(transport)) = (net_runtime, net_transport)
+        {
+            let net_stop = ctrl.stop_flag();
+            let deliverer = VirtioNetRxDeliverer::new(rx_pending, transport, Arc::clone(&net_stop));
+            scope.spawn(move || {
+                prepared.run_worker(tx_rx, |frame| deliverer.deliver(frame), net_stop);
+            });
+        }
+
+        // 5. Control Plane RPC v1 worker thread (stdio or Named Pipe).
+        if stdio_control {
+            let h = Arc::clone(&control_handler);
+            let stop_flag = ctrl.stop_flag();
+            scope.spawn(move || {
+                control::run_stdio_control_loop(h.as_ref(), &stop_flag);
+            });
+        } else if let Some(ref pipe_srv) = named_pipe_server {
+            let srv = Arc::clone(pipe_srv);
+            let h = Arc::clone(&control_handler);
+            let stop_flag = ctrl.stop_flag();
+            scope.spawn(move || {
+                srv.serve(h.as_ref(), &stop_flag);
+            });
+        }
+
+        // 6. Spawn all vCPUs `0..vcpu_count`: APs start in WHP `StartupSuspend` and wake on
         //    BSP's native xAPIC INIT-SIPI-SIPI.
         let part_ref = &partition;
         let seen_ref = &seen_msrs;
@@ -1366,7 +1625,9 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
     });
 
     drop(console_guard);
-    // Drop VirtIO devices (closing host disk handles) before tearing down WHP partition.
+    drop(named_pipe_server);
+    drop(control_handler);
+    // Drop VirtIO devices (closing host disk/serial handles) before tearing down WHP partition.
     drop(bus);
     partition.close()?;
     vcpu_result?;
@@ -1377,6 +1638,11 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         .unwrap()
         .clone()
         .unwrap_or(VmExitReason::Halted);
+
+    if stdio_control {
+        control::emit_stdout_line(&control::format_stopped_event(final_reason.as_str()));
+    }
+
     let output = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
     Ok(VmRunReport {
         reason: final_reason,

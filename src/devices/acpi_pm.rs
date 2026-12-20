@@ -37,7 +37,6 @@ impl AcpiPm {
 
     /// Triggers the ACPI fixed-hardware Power Button event (`PM1_STS` bit 8).
     /// Returns the resulting SCI line state (`true` if guest enabled `PM1_EN` bit 8).
-    #[allow(dead_code)]
     pub fn press_power_button(&mut self) -> bool {
         self.pm1_sts |= PM1_PWRBTN_BIT;
         self.sci_asserted()
