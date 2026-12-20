@@ -7,6 +7,7 @@ publish = false
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
+    "Win32_Security_Cryptography",
     "Win32_System_Console",
     "Win32_System_Hypervisor",
     "Win32_System_Memory",

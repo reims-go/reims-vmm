@@ -1,0 +1,87 @@
+//! VirtIO 1.1+ MMIO v2 transport and devices (`virtio-blk`, `virtio-rng`).
+
+pub mod blk;
+pub mod mmio;
+pub mod queue;
+pub mod rng;
+
+use crate::memory::GuestRam;
+use queue::Descriptor;
+
+/// First VirtIO-MMIO device slot GPA (inside the 3..4 GiB MMIO hole).
+pub const VIRTIO_MMIO_BASE: u64 = 0xD000_0000;
+/// Size / stride of each VirtIO-MMIO register aperture (4 KiB).
+pub const VIRTIO_MMIO_STRIDE: u64 = 0x1000;
+
+/// Safe IOAPIC GSIs for VirtIO-MMIO devices:
+/// excludes GSI 2 (PIT), 4 (COM1), 8 (CMOS RTC), and 9 (ACPI SCI).
+pub const VIRTIO_MMIO_SAFE_GSIS: &[u8] = &[5, 6, 7, 10, 11, 12, 13, 14, 15];
+
+/// VirtIO 1.0+ compliance feature bit (mandatory for MMIO version 2).
+pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+
+/// Device IDs from VirtIO specification section 5.
+pub const VIRTIO_ID_BLOCK: u32 = 2;
+pub const VIRTIO_ID_RNG: u32 = 4;
+
+/// Transport-independent backend interface implemented by concrete VirtIO devices
+/// (`virtio-blk`, `virtio-rng`, ...), reusable across MMIO and future PCI transports.
+pub trait VirtioDevice: Send {
+    fn device_id(&self) -> u32;
+    fn device_features(&self) -> u64;
+    fn queue_max_sizes(&self) -> &[u16];
+    fn read_config(&self, offset: u64, data: &mut [u8]);
+    fn write_config(&mut self, offset: u64, data: &[u8]);
+    /// Processes one popped descriptor chain on `queue_idx`, returning the total number of bytes
+    /// written into device-writable descriptors.
+    fn process_chain(&mut self, queue_idx: usize, chain: &[Descriptor], mem: &GuestRam) -> u32;
+    fn reset(&mut self);
+}
+
+/// Allocated GPA aperture and IOAPIC GSI for one VirtIO-MMIO device slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtioSlotLayout {
+    pub base_gpa: u64,
+    pub size: u64,
+    pub gsi: u8,
+}
+
+impl VirtioSlotLayout {
+    /// Computes the `(base_gpa, size, gsi)` for the `slot_index`-th VirtIO device,
+    /// using only [`VIRTIO_MMIO_SAFE_GSIS`] (never colliding with RTC GSI 8 or ACPI SCI GSI 9).
+    pub fn for_slot(slot_index: usize) -> Result<Self, String> {
+        let &gsi = VIRTIO_MMIO_SAFE_GSIS.get(slot_index).ok_or_else(|| {
+            format!(
+                "too many VirtIO devices ({} max supported)",
+                VIRTIO_MMIO_SAFE_GSIS.len()
+            )
+        })?;
+        let base_gpa = VIRTIO_MMIO_BASE
+            .checked_add((slot_index as u64) * VIRTIO_MMIO_STRIDE)
+            .ok_or_else(|| "VirtIO MMIO address overflow".to_owned())?;
+
+        Ok(Self {
+            base_gpa,
+            size: VIRTIO_MMIO_STRIDE,
+            gsi,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocates_safe_gsis_excluding_rtc_and_acpi_sci() {
+        let gsis: Vec<u8> = (0..VIRTIO_MMIO_SAFE_GSIS.len())
+            .map(|i| VirtioSlotLayout::for_slot(i).unwrap().gsi)
+            .collect();
+        assert_eq!(gsis, vec![5, 6, 7, 10, 11, 12, 13, 14, 15]);
+        assert!(!gsis.contains(&8));
+        assert!(!gsis.contains(&9));
+        assert_eq!(VirtioSlotLayout::for_slot(0).unwrap().base_gpa, 0xD000_0000);
+        assert_eq!(VirtioSlotLayout::for_slot(1).unwrap().base_gpa, 0xD000_1000);
+        assert!(VirtioSlotLayout::for_slot(VIRTIO_MMIO_SAFE_GSIS.len()).is_err());
+    }
+}

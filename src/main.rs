@@ -1,4 +1,4 @@
-//! Reims VMM: Windows x64 WHP smoke probe (M1) and direct Linux kernel booter (M2).
+//! Reims VMM: Windows x64 WHP smoke probe (M1) and SMP + VirtIO Linux VM runner (M2/M3).
 
 mod acpi;
 mod boot;
@@ -15,7 +15,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use devices::virtio::blk::DiskSpec;
+
 const DEFAULT_CMDLINE: &str = "console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8";
+const MAX_CPUS: u8 = 8;
 
 fn print_usage() {
     eprintln!(
@@ -31,15 +34,30 @@ Options:
   --initrd <path>         Path to initial ramdisk (optional, e.g. initrd.gz)
   --cmdline <string>      Kernel command line
                           (default: \"{DEFAULT_CMDLINE}\")
+  --cpus <N>              Number of virtual CPUs, 1..={MAX_CPUS} (default: 1)
   --memory-mib <MiB>      Guest RAM size in MiB (default: 1024)
+  --disk <path>[,ro]      Attach RAW disk via virtio-blk (repeatable: /dev/vda, /dev/vdb, ...)
+  --no-rng                Disable default virtio-rng entropy device
   --timeout-secs <secs>   Stop VM automatically after N seconds
   --expect <text>         Stop VM with success once serial output contains <text>
   --send <text>           Send literal text to COM1 (supports \\r, \\n, \\xNN)
   --send-after <pat=txt>  Wait until serial contains <pat>, then send <txt>
   --send-delay-ms <ms>    Delay before sending scripted input (default: 500)
   --non-interactive       Do not attach stdin / raw console mode
-  --verbose               Print boot layout and unhandled MSR diagnostics"
+  --verbose               Print boot layout, SMP INIT/SIPI, and unhandled MSR diagnostics"
     );
+}
+
+fn parse_cpus(raw: &str) -> Result<u8, String> {
+    let n: u8 = raw
+        .parse()
+        .map_err(|e| format!("invalid --cpus {raw:?}: {e}"))?;
+    if !(1..=MAX_CPUS).contains(&n) {
+        return Err(format!(
+            "invalid --cpus {n}: must be in range 1..={MAX_CPUS}"
+        ));
+    }
+    Ok(n)
 }
 
 fn unescape_input(raw: &str) -> Result<Vec<u8>, String> {
@@ -79,7 +97,10 @@ fn run_boot_cli(args: &[String]) -> Result<(), String> {
     let mut kernel_path: Option<PathBuf> = None;
     let mut initrd_path: Option<PathBuf> = None;
     let mut cmdline = DEFAULT_CMDLINE.to_owned();
+    let mut vcpu_count: u8 = 1;
     let mut memory_mib: usize = 1024;
+    let mut disks: Vec<DiskSpec> = Vec::new();
+    let mut enable_rng = true;
     let mut timeout_secs: Option<u64> = None;
     let mut expect: Option<String> = None;
     let mut send_delay_ms: u64 = 500;
@@ -106,6 +127,11 @@ fn run_boot_cli(args: &[String]) -> Result<(), String> {
                 i += 1;
                 cmdline = args.get(i).ok_or("--cmdline requires a string")?.clone();
             }
+            "--cpus" => {
+                i += 1;
+                let raw = args.get(i).ok_or("--cpus requires a number (1..=8)")?;
+                vcpu_count = parse_cpus(raw)?;
+            }
             "--memory-mib" => {
                 i += 1;
                 memory_mib = args
@@ -114,6 +140,12 @@ fn run_boot_cli(args: &[String]) -> Result<(), String> {
                     .parse()
                     .map_err(|e| format!("invalid --memory-mib: {e}"))?;
             }
+            "--disk" => {
+                i += 1;
+                let spec = args.get(i).ok_or("--disk requires <path>[,ro]")?;
+                disks.push(DiskSpec::parse(spec)?);
+            }
+            "--no-rng" => enable_rng = false,
             "--timeout-secs" => {
                 i += 1;
                 timeout_secs = Some(
@@ -185,6 +217,9 @@ fn run_boot_cli(args: &[String]) -> Result<(), String> {
         initrd,
         cmdline,
         memory_mib,
+        vcpu_count,
+        disks,
+        enable_rng,
         timeout: timeout_secs.map(Duration::from_secs),
         expect: expect.clone(),
         scripted_inputs,
@@ -260,5 +295,14 @@ mod tests {
         assert_eq!(unescape_input("2\\r\\n").unwrap(), b"2\r\n");
         assert_eq!(unescape_input("\\x012\\e").unwrap(), &[0x01, b'2', 0x1B]);
         assert!(unescape_input("\\x1").is_err());
+    }
+
+    #[test]
+    fn validates_cpus_range() {
+        assert_eq!(parse_cpus("1").unwrap(), 1);
+        assert_eq!(parse_cpus("8").unwrap(), 8);
+        assert!(parse_cpus("0").is_err());
+        assert!(parse_cpus("9").is_err());
+        assert!(parse_cpus("abc").is_err());
     }
 }

@@ -1,17 +1,18 @@
-//! Windows Hypervisor Platform (WHP) x86_64 Linux VM runner.
+//! Windows Hypervisor Platform (WHP) x86_64 SMP Linux VM runner with VirtIO-MMIO devices.
 
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Console::{
     ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
-    ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
-    STD_OUTPUT_HANDLE, SetConsoleMode,
+    ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetNumberOfConsoleInputEvents,
+    GetStdHandle, INPUT_RECORD, KEY_EVENT, ReadConsoleInputA, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    SetConsoleMode,
 };
 use windows_sys::Win32::System::Hypervisor::*;
 
@@ -20,8 +21,17 @@ use crate::boot::{
 };
 use crate::devices::ioapic::IoApic;
 use crate::devices::serial::{COM1_IRQ, Serial16550};
+use crate::devices::virtio::blk::{DiskSpec, VirtioBlk};
+use crate::devices::virtio::rng::VirtioRng;
+use crate::devices::virtio::{VirtioDevice, VirtioSlotLayout};
 use crate::devices::{DeviceBus, GuestAction};
-use crate::memory::GuestMemory;
+use crate::memory::{GuestMemory, GuestRam};
+
+/// Maximum supported virtual CPUs.
+pub const MAX_VCPUS: u8 = 8;
+
+/// Maximum captured serial bytes retained in memory for diagnostics/scripting.
+const MAX_CAPTURED_SERIAL_BYTES: usize = 4 * 1024 * 1024;
 
 /// Exit codes / reasons reported by `run_linux_vm`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +58,9 @@ pub struct LinuxVmConfig {
     pub initrd: Option<Vec<u8>>,
     pub cmdline: String,
     pub memory_mib: usize,
+    pub vcpu_count: u8,
+    pub disks: Vec<DiskSpec>,
+    pub enable_rng: bool,
     pub timeout: Option<Duration>,
     pub expect: Option<String>,
     pub scripted_inputs: Vec<ScriptedInput>,
@@ -72,14 +85,49 @@ fn check_hr(op: &str, hr: i32) -> Result<(), String> {
     }
 }
 
-/// Owned handle to a WHP partition + mapped memory + vCPU 0 + WinHvEmulation handle.
+/// Per-vCPU `WinHvEmulation` handle (strictly owned by one vCPU thread, never shared).
+struct VcpuEmulator {
+    handle: *mut c_void,
+}
+
+impl VcpuEmulator {
+    fn create() -> Result<Self, String> {
+        let callbacks = WHV_EMULATOR_CALLBACKS {
+            Size: size_of::<WHV_EMULATOR_CALLBACKS>() as u32,
+            Reserved: 0,
+            WHvEmulatorIoPortCallback: Some(emu_io_port_cb),
+            WHvEmulatorMemoryCallback: Some(emu_memory_cb),
+            WHvEmulatorGetVirtualProcessorRegisters: Some(emu_get_regs_cb),
+            WHvEmulatorSetVirtualProcessorRegisters: Some(emu_set_regs_cb),
+            WHvEmulatorTranslateGvaPage: Some(emu_translate_gva_cb),
+        };
+        let mut handle = std::ptr::null_mut();
+        // SAFETY: `callbacks` has valid Size and function pointers.
+        check_hr("WHvEmulatorCreateEmulator", unsafe {
+            WHvEmulatorCreateEmulator(&callbacks, &mut handle)
+        })?;
+        Ok(Self { handle })
+    }
+}
+
+impl Drop for VcpuEmulator {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            // SAFETY: `self.handle` was created by `WHvEmulatorCreateEmulator` and is owned solely
+            // by this vCPU thread.
+            let _ = unsafe { WHvEmulatorDestroyEmulator(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Owned handle to a WHP partition + mapped `GuestRam` + vCPUs `0..vcpu_count`.
 struct WhpPartition {
     handle: WHV_PARTITION_HANDLE,
-    emulator: *mut c_void,
-    memory: Option<GuestMemory>,
+    ram: Option<Arc<GuestRam>>,
     mapped_low: u64,
     mapped_high: u64,
-    vcpu_created: bool,
+    vcpus_created: u32,
 }
 
 impl WhpPartition {
@@ -91,19 +139,25 @@ impl WhpPartition {
         })?;
         Ok(Self {
             handle,
-            emulator: std::ptr::null_mut(),
-            memory: None,
+            ram: None,
             mapped_low: 0,
             mapped_high: 0,
-            vcpu_created: false,
+            vcpus_created: 0,
         })
     }
 
-    fn setup(&mut self, memory: GuestMemory, layout: &BootLayout) -> Result<(), String> {
+    fn setup(
+        &mut self,
+        ram: Arc<GuestRam>,
+        layout: &BootLayout,
+        vcpu_count: u8,
+    ) -> Result<(), String> {
         let h = self.handle;
-        let vcpu_count = 1u32;
+        let proc_count = u32::from(vcpu_count);
         let apic_mode = WHvX64LocalApicEmulationModeXApic;
         // Bit 0: X64CpuidExit | Bit 1: X64MsrExit
+        // Note: X64ApicInitSipiExitTrap is intentionally NOT enabled so WHP's native xAPIC
+        // handles INIT-SIPI-SIPI transitions for APs directly.
         let extended_exits = WHV_EXTENDED_VM_EXITS {
             AsUINT64: (1 << 0) | (1 << 1),
         };
@@ -125,8 +179,8 @@ impl WhpPartition {
                 WHvSetPartitionProperty(
                     h,
                     WHvPartitionPropertyCodeProcessorCount,
-                    (&raw const vcpu_count).cast(),
-                    size_of_val(&vcpu_count) as u32,
+                    (&raw const proc_count).cast(),
+                    size_of_val(&proc_count) as u32,
                 ),
             )?;
             check_hr(
@@ -160,14 +214,14 @@ impl WhpPartition {
         }
 
         // Map guest memory (splitting around 3 GiB MMIO hole if RAM > 3 GiB).
-        let total = memory.size() as u64;
+        let total = ram.size() as u64;
         let low_size = total.min(MMIO_HOLE_START);
         let high_size = total.saturating_sub(MMIO_HOLE_START);
-        let base_ptr = memory.as_ptr();
-        self.memory = Some(memory);
+        let base_ptr = ram.as_ptr();
+        self.ram = Some(ram);
 
         let flags = WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute;
-        // SAFETY: `self.memory` stays alive and pinned until unmapped in `close`/`Drop`.
+        // SAFETY: `self.ram` stays alive and pinned until unmapped in `close`/`Drop`.
         unsafe {
             check_hr(
                 "map low RAM",
@@ -184,32 +238,25 @@ impl WhpPartition {
                 self.mapped_high = high_size;
             }
 
-            check_hr("create vCPU 0", WHvCreateVirtualProcessor(h, 0, 0))?;
-            self.vcpu_created = true;
+            for vp in 0..proc_count {
+                check_hr(
+                    &format!("create vCPU {vp}"),
+                    WHvCreateVirtualProcessor(h, vp, 0),
+                )?;
+                self.vcpus_created = vp + 1;
+            }
         }
 
-        // Create WinHvEmulation instance for x86_64 I/O and MMIO instruction decoding.
-        let callbacks = WHV_EMULATOR_CALLBACKS {
-            Size: size_of::<WHV_EMULATOR_CALLBACKS>() as u32,
-            Reserved: 0,
-            WHvEmulatorIoPortCallback: Some(emu_io_port_cb),
-            WHvEmulatorMemoryCallback: Some(emu_memory_cb),
-            WHvEmulatorGetVirtualProcessorRegisters: Some(emu_get_regs_cb),
-            WHvEmulatorSetVirtualProcessorRegisters: Some(emu_set_regs_cb),
-            WHvEmulatorTranslateGvaPage: Some(emu_translate_gva_cb),
-        };
-        let mut emulator = std::ptr::null_mut();
-        // SAFETY: `callbacks` has valid Size and function pointers.
-        check_hr("WHvEmulatorCreateEmulator", unsafe {
-            WHvEmulatorCreateEmulator(&callbacks, &mut emulator)
-        })?;
-        self.emulator = emulator;
-
-        self.init_vcpu_long_mode(layout)?;
+        // WHP initializes each vCPU's LAPIC ID to `vp_index` upon creation.
+        // Configure BSP in 64-bit long mode and place APs into StartupSuspend (Wait-for-SIPI).
+        self.init_vcpu_long_mode(0, layout)?;
+        for vp in 1..proc_count {
+            self.init_ap_startup_suspend(vp)?;
+        }
         Ok(())
     }
 
-    fn init_vcpu_long_mode(&self, layout: &BootLayout) -> Result<(), String> {
+    fn init_vcpu_long_mode(&self, vp_index: u32, layout: &BootLayout) -> Result<(), String> {
         let code64 = WHV_X64_SEGMENT_REGISTER {
             Base: 0,
             Limit: 0xFFFF_FFFF,
@@ -285,20 +332,30 @@ impl WhpPartition {
             // RFLAGS: reserved bit 1 set, IF=0
             WHV_REGISTER_VALUE { Reg64: 0x2 },
         ];
-        self.set_registers(&names, &values)
+        self.set_registers(vp_index, &names, &values)
+    }
+
+    /// Places an AP vCPU into WHP Wait-for-SIPI state (`StartupSuspend = 1`, bit 0 of
+    /// `WHV_INTERNAL_ACTIVITY_REGISTER`) so WHP's native xAPIC wakes it on INIT-SIPI-SIPI.
+    fn init_ap_startup_suspend(&self, vp_index: u32) -> Result<(), String> {
+        let activity = WHV_REGISTER_VALUE {
+            InternalActivity: WHV_INTERNAL_ACTIVITY_REGISTER { AsUINT64: 1 << 0 },
+        };
+        self.set_registers(vp_index, &[WHvRegisterInternalActivityState], &[activity])
     }
 
     fn set_registers(
         &self,
+        vp_index: u32,
         names: &[WHV_REGISTER_NAME],
         values: &[WHV_REGISTER_VALUE],
     ) -> Result<(), String> {
-        debug_assert_eq!(names.len(), values.len());
-        // SAFETY: `names` and `values` have identical lengths and vCPU 0 exists.
+        assert_eq!(names.len(), values.len());
+        // SAFETY: `names` and `values` have identical lengths and `vp_index` exists.
         check_hr("WHvSetVirtualProcessorRegisters", unsafe {
             WHvSetVirtualProcessorRegisters(
                 self.handle,
-                0,
+                vp_index,
                 names.as_ptr(),
                 names.len() as u32,
                 values.as_ptr(),
@@ -308,15 +365,16 @@ impl WhpPartition {
 
     fn get_registers(
         &self,
+        vp_index: u32,
         names: &[WHV_REGISTER_NAME],
         values: &mut [WHV_REGISTER_VALUE],
     ) -> Result<(), String> {
-        debug_assert_eq!(names.len(), values.len());
-        // SAFETY: `names` and `values` have identical lengths and vCPU 0 exists.
+        assert_eq!(names.len(), values.len());
+        // SAFETY: `names` and `values` have identical lengths and `vp_index` exists.
         check_hr("WHvGetVirtualProcessorRegisters", unsafe {
             WHvGetVirtualProcessorRegisters(
                 self.handle,
-                0,
+                vp_index,
                 names.as_ptr(),
                 names.len() as u32,
                 values.as_mut_ptr(),
@@ -324,7 +382,7 @@ impl WhpPartition {
         })
     }
 
-    fn dump_vcpu_state(&self) -> String {
+    fn dump_vcpu_state(&self, vp_index: u32) -> String {
         let names = [
             WHvX64RegisterRip,
             WHvX64RegisterRsp,
@@ -342,14 +400,14 @@ impl WhpPartition {
             WHvX64RegisterRdi,
         ];
         let mut vals = [WHV_REGISTER_VALUE::default(); 14];
-        if let Err(e) = self.get_registers(&names, &mut vals) {
-            return format!("<failed to read registers: {e}>");
+        if let Err(e) = self.get_registers(vp_index, &names, &mut vals) {
+            return format!("<vCPU {vp_index} failed to read registers: {e}>");
         }
         // SAFETY: All queried registers are 64-bit general/control registers.
         unsafe {
             format!(
-                "RIP={:#x} RSP={:#x} RFLAGS={:#x} CR0={:#x} CR2={:#x} CR3={:#x} CR4={:#x} EFER={:#x} \
-                 RAX={:#x} RBX={:#x} RCX={:#x} RDX={:#x} RSI={:#x} RDI={:#x}",
+                "vCPU={vp_index} RIP={:#x} RSP={:#x} RFLAGS={:#x} CR0={:#x} CR2={:#x} CR3={:#x} \
+                 CR4={:#x} EFER={:#x} RAX={:#x} RBX={:#x} RCX={:#x} RDX={:#x} RSI={:#x} RDI={:#x}",
                 vals[0].Reg64,
                 vals[1].Reg64,
                 vals[2].Reg64,
@@ -369,18 +427,15 @@ impl WhpPartition {
     }
 
     fn close(&mut self) -> Result<(), String> {
-        // SAFETY: vCPU is no longer running. Destroy emulator, vCPU, mappings, then partition.
+        // SAFETY: All vCPU threads and their emulators have already exited before `close`.
         unsafe {
-            if !self.emulator.is_null() {
+            while self.vcpus_created > 0 {
+                let vp = self.vcpus_created - 1;
                 check_hr(
-                    "WHvEmulatorDestroyEmulator",
-                    WHvEmulatorDestroyEmulator(self.emulator),
+                    &format!("delete vCPU {vp}"),
+                    WHvDeleteVirtualProcessor(self.handle, vp),
                 )?;
-                self.emulator = std::ptr::null_mut();
-            }
-            if self.vcpu_created {
-                check_hr("delete vCPU 0", WHvDeleteVirtualProcessor(self.handle, 0))?;
-                self.vcpu_created = false;
+                self.vcpus_created = vp;
             }
             if self.mapped_high > 0 {
                 check_hr(
@@ -411,9 +466,79 @@ impl Drop for WhpPartition {
             eprintln!("reims-vmm cleanup error: {err}");
             if self.mapped_low > 0 || self.mapped_high > 0 {
                 // Never free backing memory while WHP still holds a live GPA mapping.
-                std::mem::forget(self.memory.take());
+                std::mem::forget(self.ram.take());
             }
         }
+    }
+}
+
+/// Shared cross-thread coordination for stopping and canceling vCPUs.
+struct VmControl {
+    partition: WHV_PARTITION_HANDLE,
+    vcpu_count: u32,
+    stop: AtomicBool,
+    active_vcpus: AtomicU32,
+    halted_vcpus: AtomicU32,
+    exit_reason: Mutex<Option<VmExitReason>>,
+    exit_count: AtomicU64,
+}
+
+impl VmControl {
+    fn new(partition: WHV_PARTITION_HANDLE, vcpu_count: u32) -> Self {
+        Self {
+            partition,
+            vcpu_count,
+            stop: AtomicBool::new(false),
+            active_vcpus: AtomicU32::new(vcpu_count),
+            halted_vcpus: AtomicU32::new(0),
+            exit_reason: Mutex::new(None),
+            exit_count: AtomicU64::new(0),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+    }
+
+    fn request_stop(&self, reason: VmExitReason) {
+        if !self.stop.swap(true, Ordering::SeqCst) {
+            *self.exit_reason.lock().unwrap() = Some(reason);
+        }
+        self.cancel_all_once();
+    }
+
+    fn cancel_all_once(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for vp in 0..self.vcpu_count {
+            // SAFETY: WHP allows cross-thread cancellation while the partition is live.
+            unsafe {
+                let _ = WHvCancelRunVirtualProcessor(self.partition, vp, 0);
+            }
+        }
+    }
+
+    /// Repeatedly cancels all vCPUs every 50ms until every vCPU thread has exited,
+    /// closing any race between `stop` visibility and `WHvRunVirtualProcessor` re-entry.
+    fn cancel_until_all_stopped(&self) {
+        self.cancel_all_once();
+        while self.active_vcpus.load(Ordering::SeqCst) > 0 {
+            for vp in 0..self.vcpu_count {
+                // SAFETY: Partition stays alive until after all scoped vCPU threads join.
+                unsafe {
+                    let _ = WHvCancelRunVirtualProcessor(self.partition, vp, 0);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Decrements `VmControl::active_vcpus` unconditionally when a vCPU thread returns.
+struct ActiveVcpuGuard<'a>(&'a VmControl);
+
+impl Drop for ActiveVcpuGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_vcpus.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -421,7 +546,7 @@ impl Drop for WhpPartition {
 struct EmuContext<'a> {
     partition: WHV_PARTITION_HANDLE,
     vp_index: u32,
-    bus: &'a mut DeviceBus,
+    bus: &'a DeviceBus,
 }
 
 unsafe extern "system" fn emu_io_port_cb(
@@ -429,7 +554,7 @@ unsafe extern "system" fn emu_io_port_cb(
     io_access: *mut WHV_EMULATOR_IO_ACCESS_INFO,
 ) -> i32 {
     // SAFETY: `context` points to a valid `EmuContext` for the duration of `TryIoEmulation`.
-    let ctx = unsafe { &mut *(context as *mut EmuContext<'_>) };
+    let ctx = unsafe { &*(context as *const EmuContext<'_>) };
     let access = unsafe { &mut *io_access };
     if access.Direction == 0 {
         access.Data = ctx.bus.io_read(access.Port, access.AccessSize);
@@ -445,7 +570,7 @@ unsafe extern "system" fn emu_memory_cb(
     mem_access: *mut WHV_EMULATOR_MEMORY_ACCESS_INFO,
 ) -> i32 {
     // SAFETY: `context` points to a valid `EmuContext` for the duration of `TryMmioEmulation`.
-    let ctx = unsafe { &mut *(context as *mut EmuContext<'_>) };
+    let ctx = unsafe { &*(context as *const EmuContext<'_>) };
     let access = unsafe { &mut *mem_access };
     let size = access.AccessSize.min(8);
     if access.Direction == 0 {
@@ -503,6 +628,7 @@ fn inject_whp_interrupt(
     vector: u8,
     is_logical: bool,
     is_level: bool,
+    logged_err: &AtomicBool,
 ) {
     let dest_mode = if is_logical {
         WHvX64InterruptDestinationModeLogical
@@ -522,8 +648,14 @@ fn inject_whp_interrupt(
         Destination: dest_apic_id,
         Vector: u32::from(vector),
     };
-    // SAFETY: `partition` is valid while interrupt threads are joined before `close()`.
-    let _ = unsafe { WHvRequestInterrupt(partition, &ctrl, size_of_val(&ctrl) as u32) };
+    // SAFETY: `partition` is valid while all threads are joined before `close()`.
+    let hr = unsafe { WHvRequestInterrupt(partition, &ctrl, size_of_val(&ctrl) as u32) };
+    if hr < 0 && !logged_err.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "[reims-vmm] WHvRequestInterrupt failed HRESULT=0x{hr:08x} \
+             (dest={dest_apic_id} vec={vector:#x} logical={is_logical} level={is_level})"
+        );
+    }
 }
 
 fn instruction_len(vp: &WHV_VP_EXIT_CONTEXT, fallback: u64) -> u64 {
@@ -533,6 +665,8 @@ fn instruction_len(vp: &WHV_VP_EXIT_CONTEXT, fallback: u64) -> u64 {
 
 fn handle_cpuid(
     partition: &WhpPartition,
+    vp_index: u32,
+    vcpu_count: u8,
     vp: &WHV_VP_EXIT_CONTEXT,
     cpuid: &WHV_X64_CPUID_ACCESS_CONTEXT,
 ) -> Result<(), String> {
@@ -545,8 +679,8 @@ fn handle_cpuid(
 
     match leaf {
         0x0000_0001 => {
-            // Single vCPU: APIC ID 0, logical count 1
-            ebx = (ebx & 0x0000_FFFF) | (1 << 16);
+            // EBX[31:24] = initial APIC ID, EBX[23:16] = logical processor count.
+            ebx = (ebx & 0x0000_FFFF) | (u32::from(vcpu_count) << 16) | (vp_index << 24);
             // Clear VMX(5), SMX(6), EST(7), TM2(8), PDCM(15), DCA(18), x2APIC(21), TSC-Deadline(24).
             // Set Hypervisor Present(31).
             let clear_ecx: u32 = (1 << 5)
@@ -558,9 +692,15 @@ fn handle_cpuid(
                 | (1 << 21)
                 | (1 << 24);
             ecx = (ecx & !clear_ecx) | (1 << 31);
-            // Ensure APIC(9) set; clear ACPI thermal(22), HTT(28), TM(29), PBE(31).
-            let clear_edx: u32 = (1 << 22) | (1 << 28) | (1 << 29) | (1 << 31);
-            edx = (edx & !clear_edx) | (1 << 9);
+            // Ensure APIC(9) set; set HTT(28) when vcpu_count > 1; clear ACPI(22), TM(29), PBE(31).
+            let mut clear_edx: u32 = (1 << 22) | (1 << 29) | (1 << 31);
+            let mut set_edx: u32 = 1 << 9;
+            if vcpu_count > 1 {
+                set_edx |= 1 << 28; // HTT
+            } else {
+                clear_edx |= 1 << 28;
+            }
+            edx = (edx & !clear_edx) | set_edx;
         }
         0x0000_0006 => {
             // Advertise ARAT (bit 2: Always Running APIC Timer), disable thermal/HWP MSRs.
@@ -584,7 +724,7 @@ fn handle_cpuid(
             }
         }
         0x0000_000A | 0x0000_000B | 0x0000_001F => {
-            // No PMU counters; no multi-core extended topology leaves.
+            // No PMU counters; use Leaf 0x01 + ACPI MADT for SMP topology.
             eax = 0;
             ebx = 0;
             ecx = 0;
@@ -608,6 +748,7 @@ fn handle_cpuid(
 
     let next_rip = vp.Rip.wrapping_add(instruction_len(vp, 2));
     partition.set_registers(
+        vp_index,
         &[
             WHvX64RegisterRax,
             WHvX64RegisterRbx,
@@ -635,16 +776,17 @@ fn handle_cpuid(
 
 fn handle_msr(
     partition: &WhpPartition,
+    vp_index: u32,
     vp: &WHV_VP_EXIT_CONTEXT,
     msr: &WHV_X64_MSR_ACCESS_CONTEXT,
-    seen_msrs: &mut HashSet<u32>,
+    seen_msrs: &Mutex<HashSet<u32>>,
     verbose: bool,
 ) -> Result<(), String> {
     // SAFETY: Accessing the raw 32-bit view of WHV_X64_MSR_ACCESS_INFO.
     let is_write = unsafe { (msr.AccessInfo.AsUINT32 & 1) != 0 };
-    if verbose && seen_msrs.insert(msr.MsrNumber) {
+    if verbose && seen_msrs.lock().unwrap().insert(msr.MsrNumber) {
         eprintln!(
-            "[reims-vmm] unhandled MSR {:#x} ({})",
+            "[reims-vmm] unhandled MSR {:#x} ({}) on vCPU {vp_index}",
             msr.MsrNumber,
             if is_write { "write" } else { "read" }
         );
@@ -652,11 +794,13 @@ fn handle_msr(
     let next_rip = vp.Rip.wrapping_add(instruction_len(vp, 2));
     if is_write {
         partition.set_registers(
+            vp_index,
             &[WHvX64RegisterRip],
             &[WHV_REGISTER_VALUE { Reg64: next_rip }],
         )
     } else {
         partition.set_registers(
+            vp_index,
             &[WHvX64RegisterRax, WHvX64RegisterRdx, WHvX64RegisterRip],
             &[
                 WHV_REGISTER_VALUE { Reg64: 0 },
@@ -665,6 +809,182 @@ fn handle_msr(
             ],
         )
     }
+}
+
+/// Runs one vCPU (`vp_index == 0` is BSP; APs start in WHP `StartupSuspend` and wake via
+/// WHP's native xAPIC INIT-SIPI-SIPI handling).
+fn run_vcpu_loop(
+    partition: &WhpPartition,
+    vp_index: u32,
+    vcpu_count: u8,
+    bus: &DeviceBus,
+    ctrl: &VmControl,
+    seen_msrs: &Mutex<HashSet<u32>>,
+    verbose: bool,
+) -> Result<(), String> {
+    let _active_guard = ActiveVcpuGuard(ctrl);
+    let emulator = VcpuEmulator::create()?;
+    let mut local_exits = 0u64;
+    let mut exit_ctx = WHV_RUN_VP_EXIT_CONTEXT::default();
+
+    let result: Result<(), String> = loop {
+        if ctrl.is_stopped() {
+            break Ok(());
+        }
+        // SAFETY: This thread exclusively owns `WHvRunVirtualProcessor` for `vp_index`.
+        let hr = unsafe {
+            WHvRunVirtualProcessor(
+                partition.handle,
+                vp_index,
+                (&raw mut exit_ctx).cast(),
+                size_of_val(&exit_ctx) as u32,
+            )
+        };
+        if let Err(e) = check_hr("WHvRunVirtualProcessor", hr) {
+            break Err(format!("vCPU {vp_index}: {e}"));
+        }
+        local_exits += 1;
+
+        #[allow(non_upper_case_globals)]
+        match exit_ctx.ExitReason {
+            WHvRunVpExitReasonX64IoPortAccess => {
+                // SAFETY: Tag guarantees `IoPortAccess` union arm is active.
+                let io_ctx = unsafe { exit_ctx.Anonymous.IoPortAccess };
+                let mut emu_ctx = EmuContext {
+                    partition: partition.handle,
+                    vp_index,
+                    bus,
+                };
+                let mut status = WHV_EMULATOR_STATUS::default();
+                let hr = unsafe {
+                    WHvEmulatorTryIoEmulation(
+                        emulator.handle,
+                        (&raw mut emu_ctx).cast(),
+                        &exit_ctx.VpContext,
+                        &io_ctx,
+                        &mut status,
+                    )
+                };
+                if let Err(e) = check_hr("WHvEmulatorTryIoEmulation", hr) {
+                    break Err(e);
+                }
+                let status_bits = unsafe { status.AsUINT32 };
+                if (status_bits & 1) == 0 {
+                    break Err(format!(
+                        "I/O emulation failed port={:#x} status={status_bits:#x} {}",
+                        io_ctx.PortNumber,
+                        partition.dump_vcpu_state(vp_index)
+                    ));
+                }
+            }
+            WHvRunVpExitReasonMemoryAccess => {
+                // SAFETY: Tag guarantees `MemoryAccess` union arm is active.
+                let mem_ctx = unsafe { exit_ctx.Anonymous.MemoryAccess };
+                let mut emu_ctx = EmuContext {
+                    partition: partition.handle,
+                    vp_index,
+                    bus,
+                };
+                let mut status = WHV_EMULATOR_STATUS::default();
+                let hr = unsafe {
+                    WHvEmulatorTryMmioEmulation(
+                        emulator.handle,
+                        (&raw mut emu_ctx).cast(),
+                        &exit_ctx.VpContext,
+                        &mem_ctx,
+                        &mut status,
+                    )
+                };
+                if let Err(e) = check_hr("WHvEmulatorTryMmioEmulation", hr) {
+                    break Err(e);
+                }
+                let status_bits = unsafe { status.AsUINT32 };
+                if (status_bits & 1) == 0 {
+                    break Err(format!(
+                        "MMIO emulation failed gpa={:#x} gva={:#x} status={status_bits:#x} {}",
+                        mem_ctx.Gpa,
+                        mem_ctx.Gva,
+                        partition.dump_vcpu_state(vp_index)
+                    ));
+                }
+            }
+            WHvRunVpExitReasonX64Cpuid => {
+                let cpuid = unsafe { exit_ctx.Anonymous.CpuidAccess };
+                if let Err(e) =
+                    handle_cpuid(partition, vp_index, vcpu_count, &exit_ctx.VpContext, &cpuid)
+                {
+                    break Err(e);
+                }
+            }
+            WHvRunVpExitReasonX64MsrAccess => {
+                let msr = unsafe { exit_ctx.Anonymous.MsrAccess };
+                if let Err(e) = handle_msr(
+                    partition,
+                    vp_index,
+                    &exit_ctx.VpContext,
+                    &msr,
+                    seen_msrs,
+                    verbose,
+                ) {
+                    break Err(e);
+                }
+            }
+            WHvRunVpExitReasonX64ApicEoi => {
+                let eoi = unsafe { exit_ctx.Anonymous.ApicEoi };
+                bus.ioapic.lock().unwrap().eoi(eoi.InterruptVector as u8);
+            }
+            WHvRunVpExitReasonX64Halt => {
+                let halted = ctrl.halted_vcpus.fetch_add(1, Ordering::SeqCst) + 1;
+                if vp_index == 0 || halted >= ctrl.vcpu_count {
+                    ctrl.request_stop(VmExitReason::Halted);
+                }
+                // AP halt (e.g. during shutdown `native_stop_other_cpus`) parks/exits only
+                // this AP so BSP can finish ACPI S5 poweroff cleanly.
+                break Ok(());
+            }
+            WHvRunVpExitReasonCanceled => {
+                if ctrl.is_stopped() {
+                    break Ok(());
+                }
+            }
+            WHvRunVpExitReasonUnrecoverableException => {
+                break Err(format!(
+                    "guest triple fault / unrecoverable exception: {}",
+                    partition.dump_vcpu_state(vp_index)
+                ));
+            }
+            WHvRunVpExitReasonInvalidVpRegisterValue => {
+                break Err(format!(
+                    "invalid vCPU register state: {}",
+                    partition.dump_vcpu_state(vp_index)
+                ));
+            }
+            other => {
+                break Err(format!(
+                    "unexpected VM exit reason={other:#x} {}",
+                    partition.dump_vcpu_state(vp_index)
+                ));
+            }
+        }
+
+        match bus.action() {
+            GuestAction::Continue => {}
+            GuestAction::PowerOff => {
+                ctrl.request_stop(VmExitReason::PowerOff);
+                break Ok(());
+            }
+            GuestAction::Reboot => {
+                ctrl.request_stop(VmExitReason::Reboot);
+                break Ok(());
+            }
+        }
+    };
+
+    ctrl.exit_count.fetch_add(local_exits, Ordering::Relaxed);
+    if result.is_err() {
+        ctrl.cancel_all_once();
+    }
+    result
 }
 
 /// RAII guard switching Windows console into raw/VT mode for interactive serial sessions
@@ -709,6 +1029,10 @@ impl ConsoleGuard {
         }
         guard
     }
+
+    fn has_console_input(&self) -> bool {
+        self.in_mode.is_some()
+    }
 }
 
 impl Drop for ConsoleGuard {
@@ -724,8 +1048,46 @@ impl Drop for ConsoleGuard {
     }
 }
 
-/// Boots a Linux kernel + optional initrd on WHP and drives its serial console until exit.
+/// Boots a Linux kernel + optional initrd on WHP with SMP and VirtIO-MMIO devices.
 pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
+    if !(1..=MAX_VCPUS).contains(&config.vcpu_count) {
+        return Err(format!(
+            "invalid --cpus {}: must be in range 1..={MAX_VCPUS}",
+            config.vcpu_count
+        ));
+    }
+
+    // Prepare VirtIO devices first so we validate disk paths and emit ACPI DSDT `LNRO0005`
+    // descriptors before sealing guest memory.
+    let mut virtio_pending: Vec<(VirtioSlotLayout, Box<dyn VirtioDevice>)> = Vec::new();
+    for (disk_idx, spec) in config.disks.iter().enumerate() {
+        let blk = VirtioBlk::open(&spec.path, spec.read_only, disk_idx)?;
+        let slot = VirtioSlotLayout::for_slot(virtio_pending.len())?;
+        if config.verbose {
+            eprintln!(
+                "[reims-vmm] virtio-blk[{disk_idx}]: {} ({}, {} sectors) @ {:#x} GSI {}",
+                spec.path.display(),
+                if spec.read_only { "ro" } else { "rw" },
+                blk.capacity_sectors(),
+                slot.base_gpa,
+                slot.gsi
+            );
+        }
+        virtio_pending.push((slot, Box::new(blk)));
+    }
+    if config.enable_rng {
+        let slot = VirtioSlotLayout::for_slot(virtio_pending.len())?;
+        if config.verbose {
+            eprintln!(
+                "[reims-vmm] virtio-rng @ {:#x} GSI {}",
+                slot.base_gpa, slot.gsi
+            );
+        }
+        virtio_pending.push((slot, Box::new(VirtioRng::new())));
+    }
+
+    let slot_layouts: Vec<VirtioSlotLayout> = virtio_pending.iter().map(|(s, _)| *s).collect();
+
     let mem_bytes = config
         .memory_mib
         .checked_mul(1024 * 1024)
@@ -736,13 +1098,15 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         &config.bzimage,
         config.initrd.as_deref(),
         &config.cmdline,
-        1,
+        config.vcpu_count,
+        &slot_layouts,
     )?;
 
     if config.verbose {
         eprintln!(
-            "[reims-vmm] boot layout: proto={:#06x} entry={:#x} kernel={:#x} ({} B) \
-             initrd={:#x} ({} B) rsdp={:#x} ram={} MiB",
+            "[reims-vmm] boot layout: cpus={} proto={:#06x} entry={:#x} kernel={:#x} ({} B) \
+             initrd={:#x} ({} B) rsdp={:#x} ram={} MiB virtio_devices={}",
+            config.vcpu_count,
             layout.protocol_version,
             layout.entry_rip,
             layout.kernel_gpa,
@@ -750,48 +1114,70 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
             layout.initrd_gpa,
             layout.initrd_len,
             layout.rsdp_gpa,
-            config.memory_mib
+            config.memory_mib,
+            slot_layouts.len()
         );
     }
 
+    // Seal `GuestMemory` into shared `Arc<GuestRam>` before starting any vCPU.
+    let ram = mem.into_ram();
     let mut partition = WhpPartition::create()?;
-    partition.setup(mem, &layout)?;
+    partition.setup(Arc::clone(&ram), &layout, config.vcpu_count)?;
 
     let partition_handle = partition.handle;
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let exit_reason = Arc::new(Mutex::new(None::<VmExitReason>));
+    let ctrl = Arc::new(VmControl::new(
+        partition_handle,
+        u32::from(config.vcpu_count),
+    ));
     let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
     let expect_pattern = config.expect.clone();
+    let expect_window_cap = expect_pattern
+        .as_ref()
+        .map_or(0, |p| (p.len() * 4).max(4096));
+    let mut expect_window = Vec::<u8>::with_capacity(expect_window_cap);
 
     let captured_tx = Arc::clone(&captured);
-    let stop_tx = Arc::clone(&stop_flag);
-    let reason_tx = Arc::clone(&exit_reason);
+    let ctrl_tx = Arc::clone(&ctrl);
     let serial = Arc::new(Mutex::new(Serial16550::new(Box::new(move |bytes| {
         let _ = io::stdout().write_all(bytes);
         let _ = io::stdout().flush();
 
-        let mut buf = captured_tx.lock().unwrap();
-        buf.extend_from_slice(bytes);
-        if let Some(ref needle) = expect_pattern
-            && String::from_utf8_lossy(&buf).contains(needle.as_str())
-            && !stop_tx.swap(true, Ordering::SeqCst)
         {
-            *reason_tx.lock().unwrap() = Some(VmExitReason::ExpectedMatched);
-            // SAFETY: Canceling a running vCPU from any thread is supported by WHP.
-            unsafe {
-                let _ = WHvCancelRunVirtualProcessor(partition_handle, 0, 0);
+            let mut buf = captured_tx.lock().unwrap();
+            if buf.len() < MAX_CAPTURED_SERIAL_BYTES {
+                let avail = MAX_CAPTURED_SERIAL_BYTES - buf.len();
+                let take = bytes.len().min(avail);
+                buf.extend_from_slice(&bytes[..take]);
+            }
+        }
+
+        if let Some(ref needle) = expect_pattern {
+            expect_window.extend_from_slice(bytes);
+            if expect_window.len() > expect_window_cap {
+                let trim = expect_window.len() - expect_window_cap;
+                expect_window.drain(..trim);
+            }
+            if String::from_utf8_lossy(&expect_window).contains(needle.as_str()) {
+                ctrl_tx.request_stop(VmExitReason::ExpectedMatched);
             }
         }
     }))));
 
+    let irq_err_logged = Arc::new(AtomicBool::new(false));
+    let irq_err_clone = Arc::clone(&irq_err_logged);
     let ioapic = Arc::new(Mutex::new(IoApic::new(Arc::new(
         move |dest, vec, logical, level| {
-            inject_whp_interrupt(partition_handle, dest, vec, logical, level);
+            inject_whp_interrupt(partition_handle, dest, vec, logical, level, &irq_err_clone);
         },
     ))));
 
     let mut bus = DeviceBus::new(Arc::clone(&serial), Arc::clone(&ioapic));
-    let _console_guard = if config.interactive {
+    for (slot, dev) in virtio_pending {
+        bus.add_virtio_device(slot, dev, Arc::clone(&ram));
+    }
+    let bus = Arc::new(bus);
+
+    let console_guard = if config.interactive {
         eprintln!("[reims-vmm] Interactive serial console attached (press Ctrl+] to exit).");
         Some(ConsoleGuard::enter_raw())
     } else {
@@ -799,51 +1185,52 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
     };
 
     let start = Instant::now();
-    let mut exit_count = 0u64;
-    let mut seen_msrs = HashSet::new();
+    let seen_msrs = Mutex::new(HashSet::<u32>::new());
 
-    // Run helper threads inside `std::thread::scope` so every thread terminates before
-    // `partition` is closed/dropped.
+    // Run all vCPU and helper threads inside `std::thread::scope` so every thread terminates
+    // cleanly before `partition` is closed/dropped.
     let vcpu_result: Result<(), String> = std::thread::scope(|scope| {
         // 1. Timeout watchdog thread (if configured).
         if let Some(limit) = config.timeout {
-            let stop_w = Arc::clone(&stop_flag);
-            let reason_w = Arc::clone(&exit_reason);
+            let ctrl_w = Arc::clone(&ctrl);
             scope.spawn(move || {
                 let deadline = start + limit;
-                while !stop_w.load(Ordering::SeqCst) {
+                while !ctrl_w.is_stopped() {
                     let now = Instant::now();
                     if now >= deadline {
-                        if !stop_w.swap(true, Ordering::SeqCst) {
-                            *reason_w.lock().unwrap() = Some(VmExitReason::Timeout);
-                        }
-                        // SAFETY: WHP permits cross-thread vCPU cancellation while partition lives.
-                        unsafe {
-                            let _ = WHvCancelRunVirtualProcessor(partition_handle, 0, 0);
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    } else {
-                        let step = (deadline - now).min(Duration::from_millis(50));
-                        std::thread::sleep(step);
+                        ctrl_w.request_stop(VmExitReason::Timeout);
+                        break;
                     }
+                    let step = (deadline - now).min(Duration::from_millis(50));
+                    std::thread::sleep(step);
                 }
             });
         }
 
         // 2. Scripted input feeder thread (for automated interactive tests).
         if !config.scripted_inputs.is_empty() {
-            let stop_s = Arc::clone(&stop_flag);
+            let ctrl_s = Arc::clone(&ctrl);
             let serial_s = Arc::clone(&serial);
             let ioapic_s = Arc::clone(&ioapic);
             let captured_s = Arc::clone(&captured);
             let scripts = config.scripted_inputs.clone();
             scope.spawn(move || {
+                let mut scan_from = 0usize;
                 for item in scripts {
                     if let Some(ref wait_for) = item.after_expect {
-                        while !stop_s.load(Ordering::SeqCst) {
+                        let overlap = wait_for.len().saturating_sub(1);
+                        while !ctrl_s.is_stopped() {
                             let matched = {
                                 let buf = captured_s.lock().unwrap();
-                                String::from_utf8_lossy(&buf).contains(wait_for.as_str())
+                                let start_idx = scan_from.saturating_sub(overlap);
+                                let slice = &buf[start_idx..];
+                                if String::from_utf8_lossy(slice).contains(wait_for.as_str()) {
+                                    scan_from = buf.len();
+                                    true
+                                } else {
+                                    scan_from = buf.len();
+                                    false
+                                }
                             };
                             if matched {
                                 break;
@@ -852,15 +1239,14 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
                         }
                     }
                     let wake = Instant::now() + item.delay;
-                    while !stop_s.load(Ordering::SeqCst) && Instant::now() < wake {
+                    while !ctrl_s.is_stopped() && Instant::now() < wake {
                         std::thread::sleep(Duration::from_millis(25));
                     }
-                    if stop_s.load(Ordering::SeqCst) {
+                    if ctrl_s.is_stopped() {
                         break;
                     }
-                    // Feed bytes one-by-one with tiny spacing so the guest UART ISR drains cleanly.
                     for &b in &item.bytes {
-                        if stop_s.load(Ordering::SeqCst) {
+                        if ctrl_s.is_stopped() {
                             break;
                         }
                         let raise = serial_s.lock().unwrap().enqueue_rx(&[b]);
@@ -873,34 +1259,52 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
             });
         }
 
-        // 3. Interactive stdin feeder thread (note: detached on exit if blocked on stdin read;
-        //    we only spawn it inside a non-scoped thread when interactive=true, OR poll console
-        //    events on Windows so it joins cleanly!).
-        if config.interactive {
-            let stop_in = Arc::clone(&stop_flag);
-            let reason_in = Arc::clone(&exit_reason);
+        // 3. Cancellable interactive console stdin feeder inside `std::thread::scope`
+        //    (no detached thread, zero risk of UAF on `partition_handle`).
+        if let Some(ref guard) = console_guard
+            && guard.has_console_input()
+        {
+            let h_in = guard.in_handle as usize;
+            let ctrl_in = Arc::clone(&ctrl);
             let serial_in = Arc::clone(&serial);
             let ioapic_in = Arc::clone(&ioapic);
-            std::thread::spawn(move || {
-                let mut stdin = io::stdin();
-                let mut byte = [0u8; 1];
-                while !stop_in.load(Ordering::SeqCst) {
-                    match stdin.read(&mut byte) {
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {
-                            // Ctrl+] (0x1D) detaches and stops the VM cleanly.
-                            if byte[0] == 0x1D {
-                                if !stop_in.swap(true, Ordering::SeqCst) {
-                                    *reason_in.lock().unwrap() = Some(VmExitReason::UserEscape);
-                                }
-                                unsafe {
-                                    let _ = WHvCancelRunVirtualProcessor(partition_handle, 0, 0);
-                                }
+            scope.spawn(move || {
+                let handle = h_in as HANDLE;
+                while !ctrl_in.is_stopped() {
+                    let mut count = 0u32;
+                    // SAFETY: `handle` is the valid STD_INPUT_HANDLE console for this process.
+                    if unsafe { GetNumberOfConsoleInputEvents(handle, &mut count) } == 0 {
+                        break;
+                    }
+                    if count == 0 {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    let mut rec = INPUT_RECORD::default();
+                    let mut read = 0u32;
+                    if unsafe { ReadConsoleInputA(handle, &mut rec, 1, &mut read) } == 0
+                        || read == 0
+                    {
+                        break;
+                    }
+                    if rec.EventType == KEY_EVENT as u16 {
+                        // SAFETY: `EventType == KEY_EVENT` guarantees `KeyEvent` union arm is active.
+                        let key = unsafe { rec.Event.KeyEvent };
+                        if key.bKeyDown != 0 {
+                            let ch = unsafe { key.uChar.AsciiChar } as u8;
+                            if ch == 0x1D {
+                                // Ctrl+] detaches and stops the VM cleanly.
+                                ctrl_in.request_stop(VmExitReason::UserEscape);
                                 break;
                             }
-                            let raise = serial_in.lock().unwrap().enqueue_rx(&byte);
-                            if raise {
-                                ioapic_in.lock().unwrap().assert_irq(COM1_IRQ);
+                            if ch != 0 {
+                                let repeat = key.wRepeatCount.max(1);
+                                for _ in 0..repeat {
+                                    let raise = serial_in.lock().unwrap().enqueue_rx(&[ch]);
+                                    if raise {
+                                        ioapic_in.lock().unwrap().assert_irq(COM1_IRQ);
+                                    }
+                                }
                             }
                         }
                     }
@@ -908,156 +1312,67 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
             });
         }
 
-        // Main vCPU 0 execution loop.
-        let mut exit_ctx = WHV_RUN_VP_EXIT_CONTEXT::default();
-        loop {
-            if stop_flag.load(Ordering::SeqCst) {
-                break;
-            }
-            // SAFETY: Single vCPU thread owns `WHvRunVirtualProcessor` for vCPU 0.
-            let hr = unsafe {
-                WHvRunVirtualProcessor(
-                    partition.handle,
-                    0,
-                    (&raw mut exit_ctx).cast(),
-                    size_of_val(&exit_ctx) as u32,
+        // 4. Spawn all vCPUs `0..vcpu_count`: APs start in WHP `StartupSuspend` and wake on
+        //    BSP's native xAPIC INIT-SIPI-SIPI.
+        let part_ref = &partition;
+        let seen_ref = &seen_msrs;
+        let mut ap_handles = Vec::with_capacity(usize::from(config.vcpu_count.saturating_sub(1)));
+        for vp in 1..u32::from(config.vcpu_count) {
+            let bus_vp = Arc::clone(&bus);
+            let ctrl_vp = Arc::clone(&ctrl);
+            let vcpu_count = config.vcpu_count;
+            let verbose = config.verbose;
+            ap_handles.push(scope.spawn(move || {
+                run_vcpu_loop(
+                    part_ref, vp, vcpu_count, &bus_vp, &ctrl_vp, seen_ref, verbose,
                 )
-            };
-            check_hr("WHvRunVirtualProcessor", hr)?;
-            exit_count += 1;
+            }));
+        }
 
-            #[allow(non_upper_case_globals)]
-            match exit_ctx.ExitReason {
-                WHvRunVpExitReasonX64IoPortAccess => {
-                    // SAFETY: Tag guarantees `IoPortAccess` union arm is active.
-                    let io_ctx = unsafe { exit_ctx.Anonymous.IoPortAccess };
-                    let mut emu_ctx = EmuContext {
-                        partition: partition.handle,
-                        vp_index: 0,
-                        bus: &mut bus,
-                    };
-                    let mut status = WHV_EMULATOR_STATUS::default();
-                    let hr = unsafe {
-                        WHvEmulatorTryIoEmulation(
-                            partition.emulator,
-                            (&raw mut emu_ctx).cast(),
-                            &exit_ctx.VpContext,
-                            &io_ctx,
-                            &mut status,
-                        )
-                    };
-                    check_hr("WHvEmulatorTryIoEmulation", hr)?;
-                    let status_bits = unsafe { status.AsUINT32 };
-                    if (status_bits & 1) == 0 {
-                        return Err(format!(
-                            "I/O emulation failed port={:#x} status={status_bits:#x} {}",
-                            io_ctx.PortNumber,
-                            partition.dump_vcpu_state()
-                        ));
-                    }
-                }
-                WHvRunVpExitReasonMemoryAccess => {
-                    // SAFETY: Tag guarantees `MemoryAccess` union arm is active.
-                    let mem_ctx = unsafe { exit_ctx.Anonymous.MemoryAccess };
-                    let mut emu_ctx = EmuContext {
-                        partition: partition.handle,
-                        vp_index: 0,
-                        bus: &mut bus,
-                    };
-                    let mut status = WHV_EMULATOR_STATUS::default();
-                    let hr = unsafe {
-                        WHvEmulatorTryMmioEmulation(
-                            partition.emulator,
-                            (&raw mut emu_ctx).cast(),
-                            &exit_ctx.VpContext,
-                            &mem_ctx,
-                            &mut status,
-                        )
-                    };
-                    check_hr("WHvEmulatorTryMmioEmulation", hr)?;
-                    let status_bits = unsafe { status.AsUINT32 };
-                    if (status_bits & 1) == 0 {
-                        return Err(format!(
-                            "MMIO emulation failed gpa={:#x} gva={:#x} status={status_bits:#x} {}",
-                            mem_ctx.Gpa,
-                            mem_ctx.Gva,
-                            partition.dump_vcpu_state()
-                        ));
-                    }
-                }
-                WHvRunVpExitReasonX64Cpuid => {
-                    let cpuid = unsafe { exit_ctx.Anonymous.CpuidAccess };
-                    handle_cpuid(&partition, &exit_ctx.VpContext, &cpuid)?;
-                }
-                WHvRunVpExitReasonX64MsrAccess => {
-                    let msr = unsafe { exit_ctx.Anonymous.MsrAccess };
-                    handle_msr(
-                        &partition,
-                        &exit_ctx.VpContext,
-                        &msr,
-                        &mut seen_msrs,
-                        config.verbose,
-                    )?;
-                }
-                WHvRunVpExitReasonX64ApicEoi => {
-                    let eoi = unsafe { exit_ctx.Anonymous.ApicEoi };
-                    bus.ioapic.lock().unwrap().eoi(eoi.InterruptVector as u8);
-                }
-                WHvRunVpExitReasonX64Halt => {
-                    if !stop_flag.swap(true, Ordering::SeqCst) {
-                        *exit_reason.lock().unwrap() = Some(VmExitReason::Halted);
-                    }
-                    break;
-                }
-                WHvRunVpExitReasonCanceled => {
-                    break;
-                }
-                WHvRunVpExitReasonUnrecoverableException => {
-                    return Err(format!(
-                        "guest triple fault / unrecoverable exception: {}",
-                        partition.dump_vcpu_state()
-                    ));
-                }
-                WHvRunVpExitReasonInvalidVpRegisterValue => {
-                    return Err(format!(
-                        "invalid vCPU register state: {}",
-                        partition.dump_vcpu_state()
-                    ));
-                }
-                other => {
-                    return Err(format!(
-                        "unexpected VM exit reason={other:#x} {}",
-                        partition.dump_vcpu_state()
-                    ));
-                }
-            }
+        let bsp_res = run_vcpu_loop(
+            part_ref,
+            0,
+            config.vcpu_count,
+            &bus,
+            &ctrl,
+            seen_ref,
+            config.verbose,
+        );
 
-            match bus.action() {
-                GuestAction::Continue => {}
-                GuestAction::PowerOff => {
-                    if !stop_flag.swap(true, Ordering::SeqCst) {
-                        *exit_reason.lock().unwrap() = Some(VmExitReason::PowerOff);
+        // Retry-cancel all vCPUs every 50ms until every AP thread has exited cleanly.
+        ctrl.cancel_until_all_stopped();
+
+        let mut first_err = bsp_res.err();
+        for handle in ap_handles {
+            match handle.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
                     }
-                    break;
                 }
-                GuestAction::Reboot => {
-                    if !stop_flag.swap(true, Ordering::SeqCst) {
-                        *exit_reason.lock().unwrap() = Some(VmExitReason::Reboot);
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some("AP vCPU thread panicked".to_owned());
                     }
-                    break;
                 }
             }
         }
 
-        // Ensure helper threads exit before scope finishes and partition closes.
-        stop_flag.store(true, Ordering::SeqCst);
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     });
 
+    drop(console_guard);
+    // Drop VirtIO devices (closing host disk handles) before tearing down WHP partition.
+    drop(bus);
     partition.close()?;
     vcpu_result?;
 
-    let final_reason = exit_reason
+    let final_reason = ctrl
+        .exit_reason
         .lock()
         .unwrap()
         .clone()
@@ -1066,7 +1381,7 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
     Ok(VmRunReport {
         reason: final_reason,
         elapsed: start.elapsed(),
-        exit_count,
+        exit_count: ctrl.exit_count.load(Ordering::Relaxed),
         captured_output: output,
     })
 }

@@ -1,7 +1,8 @@
 //! x86_64 Linux bzImage direct-boot loader (Linux x86 Boot Protocol 2.06+ / 64-bit entry).
 
 use crate::acpi::write_acpi_tables;
-use crate::memory::GuestMemory;
+use crate::devices::virtio::VirtioSlotLayout;
+pub use crate::memory::{GuestMemory, HIGH_RAM_START, MMIO_HOLE_START};
 
 /// Guest physical addresses for low-memory boot structures.
 pub const GDT_GPA: u64 = 0x0000_0500;
@@ -14,9 +15,6 @@ pub const INITIAL_STACK_GPA: u64 = 0x0008_F000;
 
 /// Protected-mode/64-bit kernel load base (16 MiB, aligned for relocatable kernels).
 pub const KERNEL_LOAD_GPA: u64 = 0x0100_0000;
-/// 32-bit PCI/MMIO hole starts at 3 GiB (leaves room for IOAPIC/LAPIC/etc. below 4 GiB).
-pub const MMIO_HOLE_START: u64 = 0xC000_0000;
-pub const HIGH_RAM_START: u64 = 0x1_0000_0000;
 
 /// GDT selectors configured for 64-bit direct entry (`startup_64`).
 pub const CODE64_SELECTOR: u16 = 0x08;
@@ -241,6 +239,7 @@ pub fn load_linux(
     initrd: Option<&[u8]>,
     cmdline: &str,
     vcpu_count: u8,
+    virtio_slots: &[VirtioSlotLayout],
 ) -> Result<BootLayout, String> {
     let info = parse_bzimage(bzimage)?;
     if info.xloadflags & XLF_KERNEL_64 == 0 {
@@ -256,7 +255,7 @@ pub fn load_linux(
     // 1. GDT + 4-level identity page tables + ACPI tables
     let gdt_limit = write_gdt(mem)?;
     write_identity_page_tables(mem)?;
-    let rsdp_gpa = write_acpi_tables(mem, vcpu_count)?;
+    let rsdp_gpa = write_acpi_tables(mem, vcpu_count, virtio_slots)?;
 
     // 2. Command line (null-terminated)
     let cmdline_bytes = cmdline.as_bytes();
@@ -424,7 +423,7 @@ mod tests {
         let mut mem = GuestMemory::new(128 * 1024 * 1024).unwrap();
         let img = synthetic_bzimage();
         let initrd = vec![0xABu8; 8192];
-        let layout = load_linux(&mut mem, &img, Some(&initrd), "console=ttyS0", 1).unwrap();
+        let layout = load_linux(&mut mem, &img, Some(&initrd), "console=ttyS0", 1, &[]).unwrap();
 
         assert_eq!(layout.entry_rip, KERNEL_LOAD_GPA + 0x200);
         assert_eq!(layout.boot_params_gpa, BOOT_PARAMS_GPA);

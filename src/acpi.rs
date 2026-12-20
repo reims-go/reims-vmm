@@ -1,12 +1,15 @@
 //! Minimal ACPI 2.0/3.0 tables for direct-boot x86_64 Linux guests:
 //! RSDP -> XSDT -> { FADT (+ minimal DSDT with \_S5_), MADT }.
 
+use crate::devices::virtio::VirtioSlotLayout;
 use crate::memory::GuestMemory;
 
 /// Standard BIOS ROM area where Linux also scans for RSDP (and passed via boot_params).
 pub const RSDP_GPA: u64 = 0x000E_0000;
 pub const LAPIC_GPA: u64 = 0xFEE0_0000;
 pub const IOAPIC_GPA: u64 = 0xFEC0_0000;
+/// IOAPIC APIC ID (distinct from CPU Local APIC IDs 0..=7).
+pub const IOAPIC_ID: u8 = 8;
 
 /// ACPI PM I/O block addresses exposed to the guest via FADT.
 pub const PM1A_EVT_BLK: u16 = 0x0600;
@@ -51,17 +54,140 @@ fn write_gas_io(dst: &mut [u8], bit_width: u8, access_size: u8, addr: u64) {
     dst[4..12].copy_from_slice(&addr.to_le_bytes());
 }
 
+fn encode_pkg_length(body_len: usize) -> Vec<u8> {
+    if body_len + 1 < 0x40 {
+        vec![(body_len + 1) as u8]
+    } else if body_len + 2 < 0x1000 {
+        let len = body_len + 2;
+        vec![0x40 | ((len & 0x0F) as u8), ((len >> 4) & 0xFF) as u8]
+    } else if body_len + 3 < 0x10_0000 {
+        let len = body_len + 3;
+        vec![
+            0x80 | ((len & 0x0F) as u8),
+            ((len >> 4) & 0xFF) as u8,
+            ((len >> 12) & 0xFF) as u8,
+        ]
+    } else {
+        let len = body_len + 4;
+        vec![
+            0xC0 | ((len & 0x0F) as u8),
+            ((len >> 4) & 0xFF) as u8,
+            ((len >> 12) & 0xFF) as u8,
+            ((len >> 20) & 0xFF) as u8,
+        ]
+    }
+}
+
+fn push_aml_int(out: &mut Vec<u8>, val: u32) {
+    match val {
+        0 => out.push(0x00), // ZeroOp
+        1 => out.push(0x01), // OneOp
+        2..=0xFF => {
+            out.push(0x0A); // BytePrefix
+            out.push(val as u8);
+        }
+        0x100..=0xFFFF => {
+            out.push(0x0B); // WordPrefix
+            out.extend_from_slice(&(val as u16).to_le_bytes());
+        }
+        _ => {
+            out.push(0x0C); // DWordPrefix
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+}
+
+/// Builds an ACPI DSDT `Device (VRTn)` node with `_HID = "LNRO0005"` and `_CRS`
+/// so stock Linux kernels (including Debian with `CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=n`)
+/// automatically probe VirtIO-MMIO devices via ACPI.
+fn build_virtio_mmio_aml_device(index: usize, slot: &VirtioSlotLayout) -> Vec<u8> {
+    let tag_char = if index < 10 {
+        b'0' + (index as u8)
+    } else {
+        b'A' + ((index - 10) as u8).min(25)
+    };
+    let mut body = Vec::with_capacity(64);
+    // NameSeg: VRT0, VRT1, ...
+    body.extend_from_slice(&[b'V', b'R', b'T', tag_char]);
+
+    // Name (_HID, "LNRO0005")
+    body.push(0x08); // NameOp
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D); // StringPrefix
+    body.extend_from_slice(b"LNRO0005\0");
+
+    // Name (_UID, index)
+    body.push(0x08);
+    body.extend_from_slice(b"_UID");
+    push_aml_int(&mut body, index as u32);
+
+    // Name (_CCA, 1) — DMA cache-coherent
+    body.push(0x08);
+    body.extend_from_slice(b"_CCA");
+    body.push(0x01);
+
+    // _CRS ResourceTemplate: Memory32Fixed + Extended Interrupt + EndTag
+    let mut crs = Vec::with_capacity(23);
+    // Memory32Fixed (ReadWrite, base_gpa, size)
+    crs.push(0x86); // Large item: 32-bit Fixed Memory Range Descriptor
+    crs.extend_from_slice(&9u16.to_le_bytes());
+    crs.push(0x01); // ReadWrite
+    crs.extend_from_slice(&(slot.base_gpa as u32).to_le_bytes());
+    crs.extend_from_slice(&(slot.size as u32).to_le_bytes());
+    // Interrupt (ResourceConsumer, Edge, ActiveHigh, Exclusive) { gsi }
+    crs.push(0x89); // Large item: Extended Interrupt Descriptor
+    crs.extend_from_slice(&6u16.to_le_bytes());
+    crs.push(0x03); // Consumer(1) | Edge(2) | ActiveHigh(0) | Exclusive(0)
+    crs.push(0x01); // Interrupt table length = 1
+    crs.extend_from_slice(&u32::from(slot.gsi).to_le_bytes());
+    // EndTag
+    crs.push(0x79);
+    crs.push(0x00);
+
+    // Name (_CRS, Buffer (len) { crs... })
+    let mut buf_inner = Vec::with_capacity(2 + crs.len());
+    push_aml_int(&mut buf_inner, crs.len() as u32);
+    buf_inner.extend_from_slice(&crs);
+
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.push(0x11); // BufferOp
+    body.extend_from_slice(&encode_pkg_length(buf_inner.len()));
+    body.extend_from_slice(&buf_inner);
+
+    // Wrap in DeviceOp (0x5B 0x82) + PkgLength + body
+    let mut dev = Vec::with_capacity(2 + 2 + body.len());
+    dev.extend_from_slice(&[0x5B, 0x82]);
+    dev.extend_from_slice(&encode_pkg_length(body.len()));
+    dev.extend_from_slice(&body);
+    dev
+}
+
 /// Builds a minimal DSDT containing `Name (\_S5, Package (4) { 5, 5, 0, 0 })`
-/// so Linux ACPI `poweroff` writes SLP_TYPa=5 | SLP_EN to `PM1a_CNT_BLK`.
-fn build_dsdt() -> Vec<u8> {
+/// and optional `Scope (\_SB)` VirtIO-MMIO (`LNRO0005`) device descriptors.
+fn build_dsdt(virtio_slots: &[VirtioSlotLayout]) -> Vec<u8> {
     // AML: NameOp(0x08) "_S5_" PackageOp(0x12) PkgLen(0x08) NumElems(0x04)
     //      BytePrefix(0x0A) 0x05, BytePrefix(0x0A) 0x05, ZeroOp(0x00), ZeroOp(0x00)
     const S5_AML: &[u8] = &[
         0x08, b'_', b'S', b'5', b'_', 0x12, 0x08, 0x04, 0x0A, 0x05, 0x0A, 0x05, 0x00, 0x00,
     ];
-    let mut dsdt = vec![0u8; 36 + S5_AML.len()];
+    let mut aml = Vec::from(S5_AML);
+
+    if !virtio_slots.is_empty() {
+        // Scope (\_SB) { Device (VRT0) { ... } ... }
+        let mut sb_body = Vec::new();
+        sb_body.extend_from_slice(&[0x5C, b'_', b'S', b'B', b'_']); // \_SB_
+        for (idx, slot) in virtio_slots.iter().enumerate() {
+            sb_body.extend_from_slice(&build_virtio_mmio_aml_device(idx, slot));
+        }
+        aml.push(0x10); // ScopeOp
+        aml.extend_from_slice(&encode_pkg_length(sb_body.len()));
+        aml.extend_from_slice(&sb_body);
+    }
+
+    let mut dsdt = vec![0u8; 36 + aml.len()];
     fill_sdt_header(&mut dsdt, b"DSDT", 2);
-    dsdt[36..].copy_from_slice(S5_AML);
+    dsdt[36..].copy_from_slice(&aml);
     finalize_sdt(&mut dsdt);
     dsdt
 }
@@ -88,9 +214,10 @@ fn build_fadt(dsdt_gpa: u64) -> Vec<u8> {
     fadt[108] = 0x32;
     // IAPC_BOOT_ARCH (offset 109..111) = 0 (no 8042 keyboard, no VGA, no legacy probe delays)
     // Flags (offset 112..116):
-    // bit 0: WBINVD | bit 4: PWR_BUTTON | bit 5: SLP_BUTTON | bit 6: FIX_RTC
-    // bit 8: TMR_VAL_EXT (32-bit PM timer) | bit 10: RESET_REG_SUP
-    let flags: u32 = (1 << 0) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 10);
+    // bit 0: WBINVD | bit 4: PWR_BUTTON=0 (fixed-hardware power button present)
+    // bit 5: SLP_BUTTON | bit 6: FIX_RTC | bit 8: TMR_VAL_EXT (32-bit PM timer)
+    // bit 10: RESET_REG_SUP
+    let flags: u32 = (1 << 0) | (1 << 5) | (1 << 6) | (1 << 8) | (1 << 10);
     fadt[112..116].copy_from_slice(&flags.to_le_bytes());
     // RESET_REG (offset 116..128) + RESET_VALUE (offset 128)
     write_gas_io(&mut fadt[116..128], 8, 1, u64::from(RESET_REG_PORT));
@@ -127,11 +254,11 @@ fn build_madt(vcpu_count: u8) -> Vec<u8> {
         ]);
     }
 
-    // Type 1: I/O APIC (ID=1, address=0xFEC0_0000, GSI base=0)
+    // Type 1: I/O APIC (ID=IOAPIC_ID, address=0xFEC0_0000, GSI base=0)
     let mut ioapic = [0u8; 12];
     ioapic[0] = 1;
     ioapic[1] = 12;
-    ioapic[2] = 1; // IOAPIC ID
+    ioapic[2] = IOAPIC_ID;
     ioapic[4..8].copy_from_slice(&(IOAPIC_GPA as u32).to_le_bytes());
     ioapic[8..12].copy_from_slice(&0u32.to_le_bytes());
     madt.extend_from_slice(&ioapic);
@@ -203,10 +330,14 @@ fn align_up(v: u64, align: u64) -> u64 {
 
 /// Writes RSDP, XSDT, FADT, DSDT, and MADT into guest memory starting at `RSDP_GPA`.
 /// Returns `RSDP_GPA`.
-pub fn write_acpi_tables(mem: &mut GuestMemory, vcpu_count: u8) -> Result<u64, String> {
+pub fn write_acpi_tables(
+    mem: &mut GuestMemory,
+    vcpu_count: u8,
+    virtio_slots: &[VirtioSlotLayout],
+) -> Result<u64, String> {
     let rsdp_gpa = RSDP_GPA;
     let dsdt_gpa = align_up(rsdp_gpa + 64, 16);
-    let dsdt = build_dsdt();
+    let dsdt = build_dsdt(virtio_slots);
 
     let fadt_gpa = align_up(dsdt_gpa + dsdt.len() as u64, 16);
     let fadt = build_fadt(dsdt_gpa);
@@ -235,7 +366,11 @@ mod tests {
     #[test]
     fn acpi_tables_have_valid_checksums() {
         let mut mem = GuestMemory::new(0x10_0000).unwrap();
-        let rsdp_gpa = write_acpi_tables(&mut mem, 1).unwrap();
+        let slots = [
+            VirtioSlotLayout::for_slot(0).unwrap(),
+            VirtioSlotLayout::for_slot(1).unwrap(),
+        ];
+        let rsdp_gpa = write_acpi_tables(&mut mem, 1, &slots).unwrap();
         assert_eq!(rsdp_gpa, RSDP_GPA);
 
         let rsdp = mem.read_bytes(rsdp_gpa, 36).unwrap();
@@ -260,5 +395,24 @@ mod tests {
             let table = mem.read_bytes(gpa, len).unwrap();
             assert_eq!(table.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
         }
+    }
+
+    #[test]
+    fn madt_emits_entry_for_each_vcpu() {
+        let madt = build_madt(4);
+        assert_eq!(madt.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
+        // Count Type 0 (Processor Local APIC) entries starting at offset 44.
+        let mut off = 44;
+        let mut lapic_ids = Vec::new();
+        while off < madt.len() {
+            let entry_type = madt[off];
+            let entry_len = usize::from(madt[off + 1]);
+            assert!(entry_len >= 2);
+            if entry_type == 0 {
+                lapic_ids.push(madt[off + 3]);
+            }
+            off += entry_len;
+        }
+        assert_eq!(lapic_ids, vec![0, 1, 2, 3]);
     }
 }
