@@ -84,7 +84,7 @@
 ### 架构与工程结论（对 Reims-Go 的直接影响）
 1. **不要试图为国产厂商维护官方网页爬虫或直链目录**：除魅族（Flyme）和部分 vivo/iQOO 机型外，绝大多数国产厂商已将官方固件收口到 **手机端 OTA、社区帖或绑定设备 SN 的 PC 救砖工具**，直链极易失效且容易触发风控/合规风险。
 2. **Reims-Go 的标准入口必须是「本地官方原件导入器（BYO-ROM）」**：客户端统一提供「官方入口引导链接 + 本地文件拖入」，并由纯 Go 解析器自动识别包形态：
-   - **Android A/B OTA `payload.bin`（封装在 `update.zip` 内）**：覆盖魅族、vivo、OPPO/一加/真我、小米卡刷包、红魔等绝大多数现代国产 ROM（待补纯 Go `payload.bin` 解包器，免外部 Python `payload-dumper`）；
+   - **Android A/B OTA `payload.bin`（封装在 `update.zip` 内）**：覆盖魅族、vivo、OPPO/一加/真我、小米卡刷包、红魔等绝大多数现代国产 ROM（已落地纯 Go 零新依赖解析/解包器 `reims-go/internal/distro/{payload.go,payload_proto.go}`，支持直读未压缩 `update.zip` 内 `payload.bin` 及 `REPLACE/BZ/XZ/ZSTD/ZERO/DISCARD` 与 SHA-256 校验，免外部 Python `payload-dumper`）；
    - **小米 Fastboot `.tgz`（内含 `boot.img` + Sparse `super.img` / `system.img`）**：已可复用 `reims-go/internal/distro/{bootimg.go,sparse.go}`；
    - **专有加密格式（如早期 OPPO `.ozip`）**：明确提示不支持直接解密，由用户自行准备未加密官方原件。
 3. **架构边界再次确认**：上述国产手机官方包**全部为 ARM64 手机硬件构建**，在 Windows x64 宿主上无法靠 WHP 原生运行（需 M6 ARM64 全系统转译 + 虚拟 HAL/Vendor 适配）；Windows x64 现阶段测试与首发仍应聚焦 **Bliss OS x86_64** 与 **AOSP x86_64 GSI**。
