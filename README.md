@@ -97,7 +97,7 @@ cargo build --locked --release
 
 - 技术选型与决策记录见 [docs/decision.md](docs/decision.md)。
 - M4 UEFI / PCIe ECAM / `virtio-pci` / 2D 桌面规格见 [docs/m4-uefi-desktop-spec.md](docs/m4-uefi-desktop-spec.md)。
-- M5 Android 虚拟硬件、官方镜像与图形栈预研见 [docs/m5-android-architecture.md](docs/m5-android-architecture.md)。
+- M5 Android 虚拟硬件、官方镜像与图形栈预研见 [docs/m5-android-architecture.md](docs/m5-android-architecture.md) 与 [docs/m5-android-exploration.md](docs/m5-android-exploration.md)。
 - 上游 WHP 导出核对脚本见 [scripts/Compare-WhpExports.ps1](scripts/Compare-WhpExports.ps1)。
 
 ## 开发边界

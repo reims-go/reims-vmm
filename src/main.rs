@@ -1,6 +1,7 @@
 //! Reims VMM: Windows x64 WHP smoke probe (M1) and SMP + VirtIO Linux VM runner (M2/M3).
 
 mod acpi;
+mod android_bootconfig;
 mod boot;
 mod cloud_init;
 mod control;
@@ -66,6 +67,8 @@ fn print_usage() {
 Options:
   --kernel <path>                    Path to Linux bzImage (required)
   --initrd <path>                    Path to initial ramdisk (optional, e.g. initrd.gz)
+  --bootconfig <path>                Append Linux/Android bootconfig file to initrd
+  --bootconfig-param <line>          Append one bootconfig line (repeatable, e.g. k = v)
   --cmdline <string>                 Kernel command line
                                      (default: \"{DEFAULT_CMDLINE}\")
   --cpus <N>                         Number of virtual CPUs, 1..={MAX_CPUS} (default: 1)
@@ -146,6 +149,8 @@ fn unescape_input(raw: &str) -> Result<Vec<u8>, String> {
 fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
     let mut kernel_path: Option<PathBuf> = None;
     let mut initrd_path: Option<PathBuf> = None;
+    let mut bootconfig_path: Option<PathBuf> = None;
+    let mut bootconfig_params: Vec<String> = Vec::new();
     let mut cmdline = DEFAULT_CMDLINE.to_owned();
     let mut vcpu_count: u8 = 1;
     let mut memory_mib: usize = 1024;
@@ -183,6 +188,20 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
                     Some(PathBuf::from(args.get(i).ok_or_else(|| {
                         AppError::Cli("--initrd requires a path".to_owned())
                     })?));
+            }
+            "--bootconfig" => {
+                i += 1;
+                bootconfig_path =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        AppError::Cli("--bootconfig requires a path".to_owned())
+                    })?));
+            }
+            "--bootconfig-param" => {
+                i += 1;
+                let line = args.get(i).ok_or_else(|| {
+                    AppError::Cli("--bootconfig-param requires a key=value line".to_owned())
+                })?;
+                bootconfig_params.push(line.clone());
             }
             "--cmdline" => {
                 i += 1;
@@ -347,12 +366,34 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
             kernel_path.display()
         ))
     })?;
-    let initrd = match initrd_path {
+    let mut initrd = match initrd_path {
         Some(p) => Some(fs::read(&p).map_err(|e| {
             AppError::Runtime(format!("failed to read initrd {}: {e}", p.display()))
         })?),
         None => None,
     };
+
+    if bootconfig_path.is_some() || !bootconfig_params.is_empty() {
+        let mut bc_text = String::new();
+        if let Some(p) = bootconfig_path {
+            let file_text = fs::read_to_string(&p).map_err(|e| {
+                AppError::Runtime(format!("failed to read --bootconfig {}: {e}", p.display()))
+            })?;
+            bc_text.push_str(&file_text);
+            if !bc_text.is_empty() && !bc_text.ends_with('\n') {
+                bc_text.push('\n');
+            }
+        }
+        for line in bootconfig_params {
+            bc_text.push_str(&line);
+            bc_text.push('\n');
+        }
+        let base_initrd = initrd.take().unwrap_or_default();
+        initrd = Some(
+            android_bootconfig::append_bootconfig(&base_initrd, &bc_text).map_err(AppError::Cli)?,
+        );
+        cmdline = android_bootconfig::ensure_cmdline_bootconfig(&cmdline);
+    }
 
     let cloud_init_iso = if ci_user_data_path.is_some()
         || ci_meta_data_path.is_some()

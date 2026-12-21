@@ -1,0 +1,71 @@
+# M5 Android 路线深度探索报告（零虚拟机实证调研）
+
+> 2026-12-21 · 配套架构见 [m5-android-architecture.md](m5-android-architecture.md) · 本轮结论基于上游源码/规范核验，尚未启动 Android 实机测试（标注「待真机验证」）。
+
+## 1. 核心结论：三条 Android 路线的现实边界
+
+在 Windows x64 宿主上推进去 QEMU 的 Android 虚拟机，必须把**三条经常被混为一谈的技术路线**拆开决策：
+
+| 路线 | 代表系统 | CPU 执行方式 | 图形栈要求 | 官方原件与合规状态 | 推荐定位 |
+| --- | --- | --- | --- | --- | --- |
+| **路线 1：PC Android x86_64** | Bliss OS / Android-x86 | WHP 原生 x86_64 硬件虚拟化（近原生速度）；ARM App 可靠客体内用户态转译（如 `libndk_translation` / `libhoudini`） | 首期 `virtio-gpu` 2D DRM KMS（`HWC=drm_minigbm`）；进阶 `virtio-gpu` 3D | Bliss OS 官方发布 ISO（GPL/Apache-2.0 开源发行版），无搬运风险 | **M5 首发验证目标**（M4 `virtio-pci` + `virtio-gpu` 2D 完成后即可实跑） |
+| **路线 2：AOSP GKI / GSI + Cuttlefish 范式** | AOSP x86_64 GSI、Cuttlefish | WHP 原生 x86_64 硬件虚拟化 | 依赖 `virtio-gpu` + 3D（`rutabaga_gfx` + `gfxstream`）以及 `bootconfig`、`virtio-vsock`、多分区 `virtio-blk` | Google 官方 GSI / `platform-tools`（直连下载，GMS 构建须由用户确认 Google 测试许可条款） | **M5 进阶标准体系**（统一通用 Android 运行基座） |
+| **路线 3：原厂手机 ARM64 ROM** | ColorOS / HyperOS / OneUI | **Windows x64**：须全系统 ARM64 动态二进制转译（性能瓶颈在转译器而非 VMM）；<br>**Windows ARM64 (WoA)**：可走原生 WHP（如 `RanchuWoA`） | 同上 + 厂商专有 HAL/Vendor 适配 | 用户自厂商官方渠道获取原厂包，Reims 只提供开源适配配方，**永不托管搬运 ROM** | **M6 独立长期专项**（不阻塞 M5 x86_64 主线） |
+
+**重要产品洞察**：对普通 Windows x64 桌面用户而言，**路线 1（x86_64 Android + WHP 加速）在 CPU 流畅度上远胜在 x64 上硬跑全系统 ARM64 转译**；只有当目标明确是验证手机原厂 ARM64 系统本身（如 ColorOS）时，才需要路线 3。
+
+---
+
+## 2. 关键二进制格式与引导协议核验
+
+为彻底贯彻「去 QEMU / 去 `qemu-img` / 去外部刷机黑盒工具」原则，本轮核验了 Android 启动链涉及的三大二进制格式，并同步在两仓沉淀了零依赖基础实现：
+
+### 2.1 Linux / Android `bootconfig`（`include/linux/bootconfig.h`、`lib/bootconfig.c`）
+- **作用**：Android 12+（GKI / Cuttlefish）通过追加在 `initrd` 末尾的 `bootconfig` 区块向内核与 `init` 传递 `androidboot.*` 参数，避免受限于传统 cmdline 长度。
+- **二进制布局**：
+  ```text
+  [initrd 原始字节][bootconfig UTF-8 文本][0..3 字节 NUL 填充至总长 4 字节对齐][size: le32][checksum: le32]["#BOOTCONFIG\n" (12 字节)]
+  ```
+- **校验算法**：`xbc_calc_checksum` 为填充后 bootconfig 区块逐字节无符号 32 位累加和（`wrapping_add`）；`size` 为含填充字节的 bootconfig 长度；内核 cmdline 须附带 `bootconfig`。
+- **已落地基础件**：`reims-vmm/src/android_bootconfig.rs`（支持 `--bootconfig <path>` 与 `--bootconfig-param <k=v>`，自动追加至 `initrd` 并注入 `bootconfig` 内核参数，带完整单测）。
+
+### 2.2 Android Sparse Image（`system/core/libsparse/sparse_format.h`）
+- **作用**：官方 Android 构建产出的 `system.img`、`userdata.img`、`super.img` 常为 Sparse 格式，不能直接作为原始块设备挂给 `virtio-blk`。
+- **二进制结构**：
+  - 文件头（≥28 字节）：`magic = 0xED26FF3A`（LE）、`major_version = 1`、`minor_version = 0`、`file_hdr_sz`、`chunk_hdr_sz`（≥12）、`blk_sz`（4 字节倍数，通常 4096）、`total_blks`、`total_chunks`、`image_checksum`。
+  - Chunk 头（12 字节）：`0xCAC1`（RAW 原始块）、`0xCAC2`（FILL 4 字节重复填充，全零时可直接稀疏跳过）、`0xCAC3`（DONT_CARE 稀疏空洞跳过）、`0xCAC4`（CRC32 校验块）。
+- **已落地基础件**：`reims-go/internal/distro/sparse.go`（纯 Go 零外部依赖转换器，直接复用 `qcow2` 同款 NTFS `FSCTL_SET_SPARSE` 稀疏文件写入与原子提交，彻底免除 `simg2img` / `qemu-img`）。
+
+### 2.3 Android `boot.img` v0–v4（`system/tools/mkbootimg/include/bootimg/bootimg.h`）
+- **版本差异核验**：
+  - 魔数固定为 `"ANDROID!"`（偏移 `0..8`），`header_version` 在 **v0/v1/v2/v3/v4 全部版本中统一位于偏移 `40..44`**（LE u32）。
+  - **v0–v2**：可变 `page_size`（偏移 `36..40`），`kernel_size`（`8..12`）、`ramdisk_size`（`16..20`）、`cmdline[512]`（`64..576`）+ `extra_cmdline[1024]`（`608..1632`）。
+  - **v3–v4（现代 GKI）**：`page_size` 固定 **4096 字节**，`kernel_size`（`8..12`）、`ramdisk_size`（`12..16`）、`os_version`（`16..20`）、`header_size`（`20..24`）、`cmdline[1536]`（`44..1580`），v4 额外在 `1580..1584` 携带 `signature_size`；`vendor_boot.img` 另存板级 ramdisk 与 vendor bootconfig。
+- **已落地基础件**：`reims-go/internal/distro/bootimg.go`（纯 Go 只读头解析与内核/ramdisk 提取器，免除外部 `unpack_bootimg` / Python 依赖）。
+
+---
+
+## 3. 图形栈（`rutabaga_gfx` + `gfxstream`）Windows 评估
+
+- **上游解耦利好**：`rutabaga_gfx` 已从 `crosvm` 拆分为独立开源 Rust crate（核心采用 **MIT / BSD-3-Clause** 许可），无需为了 3D 图形把整个 `crosvm` 引入 `reims-vmm`。
+- **分级实施策略**（遵循前期对抗审计，不把「能亮屏」等同于「3D 加速」）：
+  1. **M5 阶段 A（纯 2D + 软件合成验证）**：直接复用 M4 `virtio-gpu` 2D + `virtio-tablet` + `virtio-keyboard` 启动 Bliss OS x86_64（`HWC=drm_minigbm`），先验证桌面渲染、触控/点击、APK 安装与 `127.0.0.1:<port> -> 5555` ADB 闭环。
+  2. **M5 阶段 B（3D 硬件加速）**：作为独立 Cargo feature（`--features gfxstream`）评估接入 `rutabaga_gfx` + `gfxstream-host`（Windows Vulkan ICD），需单独验证 `x86_64-pc-windows-gnullvm` vs `msvc` 链接兼容性与宿主驱动稳健性（**待真机验证**）。
+
+---
+
+## 4. 官方上游介质与调试工具清单（不自建镜像站）
+
+| 组件 | 官方渠道 | 许可 / 合规要点 |
+| --- | --- | --- |
+| **Bliss OS x86_64** | Bliss OS 官方发布站 / SourceForge 官方项目页 | 开源发行版；优先使用带校验和的官方 ISO |
+| **AOSP / Google GSI** | `https://developer.android.com/topic/generic-system-image/releases` | AOSP 构建为 Apache-2.0；GMS 构建受 Google 测试许可约束，须由用户主动确认下载 |
+| **Android `platform-tools` (`adb.exe`)** | `https://dl.google.com/android/repository/platform-tools-latest-windows.zip` | Apache-2.0 / Android SDK 条款；客户端按需直连官方 zip 获取或复用用户已有 `adb.exe`，不随客户端仓库提交二进制 |
+
+---
+
+## 5. 下一步真机实测前置条件（待高算力/空闲窗口）
+
+当前 Android 路线在零虚拟机阶段已完成**协议核验 + 架构分层 + `bootconfig` / Sparse / `boot.img` 三项纯代码基础件**。真正进入 Android 首屏实测只需等待 M4 交付两项底层能力：
+1. **`virtio-pci`**（现代 Android x86_64 与 Bliss OS 内核均内置 `virtio_pci`，不再依赖 `virtio_mmio` 模块加载）；
+2. **`virtio-gpu` 2D + `virtio-input`**（提供 Android SurfaceFlinger DRM/KMS 显示输出与无偏移点击输入）。
