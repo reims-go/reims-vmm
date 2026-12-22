@@ -91,8 +91,22 @@
 
 ---
 
-## 6. 下一步真机实测前置条件（待高算力/空闲窗口）
+## 6. M5 L1 真机 WHP 实测记录（2026-12-22）
 
-当前 Android 路线在零虚拟机阶段已完成**协议核验 + 架构分层 + `bootconfig` / Sparse / `boot.img` 三项纯代码基础件**。真正进入 Android 首屏实测只需等待 M4 交付两项底层能力：
-1. **`virtio-pci`**（现代 Android x86_64 与 Bliss OS 内核均内置 `virtio_pci`，不再依赖 `virtio_mmio` 模块加载）；
-2. **`virtio-gpu` 2D + `virtio-input`**（提供 Android SurfaceFlinger DRM/KMS 显示输出与无偏移点击输入）。
+在 M4.1（PCIe ECAM + `virtio-pci`）、M4.2（未修改 Debian 13 OVMF UEFI + `fw_cfg` DMA + ACPI `etc/table-loader`）与 M4.3（`virtio-gpu` 2D + `virtio-input` + Display/Input RPC）落地后，已在 Windows 10 x64 WHP 真机完成官方 Bliss OS 16.9.7 ISO 启动验证：
+
+- **测试介质**：`Bliss-v16.9.7-x86_64-OFFICIAL-foss-20241011.iso`（2,234.00 MiB，SHA-256 校验通过，只读挂载至 `virtio-blk` PCI `00:01.0`）
+- **固件与硬件配置**：未修改 `OVMF_CODE_4M.fd` + `OVMF_VARS_4M.fd`、`4 vCPU`、`3072 MiB RAM`、`virtio-gpu` 2D、`virtio-net`（`smoltcp` 用户态 NAT + `127.0.0.1:15555 -> 5555`）、`virtio-rng`、`virtio-keyboard`、`virtio-tablet`
+- **实测启动里程碑**：
+  1. **T+0s ~ T+35s**：OVMF `VirtioBlkDxe` 自动加载 ISO 内 GRUB，启动 Bliss OS x86_64 4 vCPU SMP 内核，通过 `virtio-blk` 识别 `/dev/vda` 并打印 Bliss OS 启动标语（`virtio-gpu` 202 帧）；
+  2. **T+45s**：DRM `virtio-gpu` 切至 `1280x768` 显示模式，完整渲染 Bliss OS 16 莲花 Android 开机动画（364 帧）；
+  3. **T+75s**：成功进入 **Android 13 / Bliss OS 16.9.7 完整 SystemUI**（958 帧），顶部状态栏显示时钟与以太网已连接图标（`<->`，`virtio-net` + `smoltcp` DHCP 生效），主界面渲染 **"Select a Home app"**（Taskbar for Bliss OS / Launcher3 / Smart Dock）；
+  4. **输入与电源管理**：
+     - 通过 Named Pipe 控制面调用 `input.pointer` 注入 `virtio-tablet` 指针事件后，Android `InputReader` 立即渲染出原生鼠标指针并触发 83–86 帧界面更新（当前绝对坐标到桌面指针的映射需按 `INPUT_PROP_DIRECT` 触控模式与鼠标模式细分校准）；
+     - 调用 `shutdown(acpi)` 后，ACPI SCI Power Button 事件正确触发 Android 原生电源菜单（Power off / Restart / Sleep / Advanced）；
+  5. **网络与进程收尾**：宿主转发端口 `127.0.0.1:15555` TCP 监听已就绪（Live ISO 默认未在系统设置中开启无线/TCP `adbd`，后续持久化数据盘模式将支持预设 `persist.adb.tcp.port=5555`）；每次测试结束后均验证 `reims-vmm` 与 `adb` 残留进程数为 `0`。
+
+### 后续演进项
+1. 校准 `virtio-tablet` `INPUT_PROP_DIRECT` 绝对触控坐标与 `virtio-keyboard` 键位映射，并接入 `reims-go` 前端画布流与键鼠透传；
+2. 增加 Bliss OS 持久化 `data.img` 写入盘与 `adbd`（`5555`）自动连通校验；
+3. M5 阶段 B：评估 `rutabaga_gfx` + `gfxstream`（3D 硬件加速）及 AOSP x86_64 GSI + `bootconfig` 多分区启动。
