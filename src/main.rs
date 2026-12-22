@@ -6,6 +6,8 @@ mod boot;
 mod cloud_init;
 mod control;
 mod devices;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod display_window;
 mod memory;
 mod net;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -86,6 +88,8 @@ Options:
   --no-rng                           Disable default virtio-rng entropy device
   --gpu                              Enable virtio-gpu 2D + virtio-input (default 1280x720, implies PCI)
   --display <WxH>                    Enable virtio-gpu 2D with custom resolution (e.g. 1280x720)
+  --window                           Open a native interactive Windows display window (implies --gpu)
+  --window-title <title>             Custom title for --window (default: 'Reims VMM')
   --screenshot-out <path.png>        Save final virtio-gpu framebuffer PNG on VM exit
   --virtio-transport <mmio|pci>      VirtIO transport bus (default: mmio; pci enables PCIe ECAM)
   --control <spec>                   Control Plane RPC v1: 'stdio' or 'pipe:\\\\.\\pipe\\<name>'
@@ -191,6 +195,8 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
     let mut port_forwards: Vec<PortForwardSpec> = Vec::new();
     let mut enable_rng = true;
     let mut display: Option<(u32, u32)> = None;
+    let mut enable_window = false;
+    let mut window_title = "Reims VMM".to_owned();
     let mut screenshot_out: Option<PathBuf> = None;
     let mut virtio_transport = VirtioTransportKind::Mmio;
     let mut control: Option<ControlSpec> = None;
@@ -326,6 +332,19 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
                     .get(i)
                     .ok_or_else(|| AppError::Cli("--display requires <W>x<H>".to_owned()))?;
                 display = Some(parse_display(raw).map_err(AppError::Cli)?);
+            }
+            "--window" => {
+                enable_window = true;
+                if display.is_none() {
+                    display = Some((1280, 720));
+                }
+            }
+            "--window-title" => {
+                i += 1;
+                window_title = args
+                    .get(i)
+                    .ok_or_else(|| AppError::Cli("--window-title requires a string".to_owned()))?
+                    .clone();
             }
             "--screenshot-out" => {
                 i += 1;
@@ -570,6 +589,7 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
         net: net_cfg,
         enable_rng,
         display,
+        window: enable_window.then_some(window_title),
         screenshot_out,
         virtio_transport,
         control,

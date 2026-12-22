@@ -26,14 +26,20 @@ const VIRTIO_INPUT_CFG_ABS_INFO: u8 = 0x12;
 // Linux evdev event types
 pub const EV_SYN: u16 = 0x00;
 pub const EV_KEY: u16 = 0x01;
+pub const EV_REL: u16 = 0x02;
 pub const EV_ABS: u16 = 0x03;
 
 pub const SYN_REPORT: u16 = 0x00;
+pub const REL_WHEEL: u16 = 0x08;
 pub const ABS_X: u16 = 0x00;
 pub const ABS_Y: u16 = 0x01;
 pub const BTN_LEFT: u16 = 0x110;
 pub const BTN_RIGHT: u16 = 0x111;
 pub const BTN_MIDDLE: u16 = 0x112;
+pub const BTN_TOUCH: u16 = 0x14A;
+
+// Linux evdev input properties
+const INPUT_PROP_DIRECT: u8 = 0x01;
 
 /// Maximum coordinate value advertised for `virtio-tablet` (`0..=32767`).
 pub const TABLET_ABS_MAX: u32 = 32767;
@@ -80,14 +86,23 @@ impl VirtioInputInjector {
     pub fn send_pointer(&self, x: u32, y: u32, buttons: u8) {
         let cx = x.min(TABLET_ABS_MAX);
         let cy = y.min(TABLET_ABS_MAX);
+        let left = u32::from((buttons & 1) != 0);
         self.push_events(&[
             (EV_ABS, ABS_X, cx),
             (EV_ABS, ABS_Y, cy),
-            (EV_KEY, BTN_LEFT, u32::from((buttons & 1) != 0)),
+            (EV_KEY, BTN_TOUCH, left),
+            (EV_KEY, BTN_LEFT, left),
             (EV_KEY, BTN_RIGHT, u32::from((buttons & 2) != 0)),
             (EV_KEY, BTN_MIDDLE, u32::from((buttons & 4) != 0)),
             (EV_SYN, SYN_REPORT, 0),
         ]);
+    }
+
+    pub fn send_scroll(&self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        self.push_events(&[(EV_REL, REL_WHEEL, delta as u32), (EV_SYN, SYN_REPORT, 0)]);
     }
 }
 
@@ -155,7 +170,12 @@ impl VirtioInput {
                 b.extend_from_slice(&1u16.to_le_bytes());
                 b
             }
-            VIRTIO_INPUT_CFG_PROP_BITS => Vec::new(),
+            VIRTIO_INPUT_CFG_PROP_BITS => match self.kind {
+                InputKind::Keyboard => Vec::new(),
+                // Advertise INPUT_PROP_DIRECT so Android InputReader and Linux libinput map
+                // ABS_X/ABS_Y (0..32767) directly 1:1 to guest display pixels.
+                InputKind::Tablet => vec![1u8 << INPUT_PROP_DIRECT],
+            },
             VIRTIO_INPUT_CFG_EV_BITS => match (self.kind, u16::from(self.subsel)) {
                 (InputKind::Keyboard, EV_KEY) => {
                     // Enable Linux keycodes 1..=248 (32-byte bitmap)
@@ -166,13 +186,17 @@ impl VirtioInput {
                     bits
                 }
                 (InputKind::Tablet, EV_KEY) => {
-                    // Enable BTN_LEFT (0x110), BTN_RIGHT (0x111), BTN_MIDDLE (0x112)
-                    let mut bits = vec![0u8; 36];
-                    for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE] {
+                    // Enable BTN_LEFT (0x110), BTN_RIGHT (0x111), BTN_MIDDLE (0x112), BTN_TOUCH (0x14A)
+                    let mut bits = vec![0u8; 44];
+                    for code in [BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_TOUCH] {
                         let c = usize::from(code);
                         bits[c / 8] |= 1 << (c % 8);
                     }
                     bits
+                }
+                (InputKind::Tablet, EV_REL) => {
+                    // Enable REL_WHEEL (0x08 -> byte 1, bit 0)
+                    vec![0x00, 0x01]
                 }
                 (InputKind::Tablet, EV_ABS) => {
                     // Enable ABS_X (0) and ABS_Y (1)

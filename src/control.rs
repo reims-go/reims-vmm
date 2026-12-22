@@ -85,7 +85,7 @@ pub trait ControlHandler: Send + Sync {
     fn input_key(&self, _code: u16, _pressed: bool) -> Result<(), String> {
         Err("keyboard input device not enabled".to_owned())
     }
-    fn input_pointer(&self, _x: u32, _y: u32, _buttons: u8) -> Result<(), String> {
+    fn input_pointer(&self, _x: u32, _y: u32, _buttons: u8, _scroll: i32) -> Result<(), String> {
         Err("pointer input device not enabled".to_owned())
     }
 }
@@ -107,6 +107,8 @@ struct InputPointerParams {
     y: u32,
     #[serde(default)]
     buttons: u8,
+    #[serde(default)]
+    scroll: i32,
 }
 
 #[derive(Deserialize)]
@@ -363,7 +365,7 @@ pub fn handle_request_line(line: &str, handler: &dyn ControlHandler) -> String {
                     );
                 }
             };
-            match handler.input_pointer(params.x, params.y, params.buttons) {
+            match handler.input_pointer(params.x, params.y, params.buttons, params.scroll) {
                 Ok(()) => result_response(id, json!({ "ok": true })),
                 Err(msg) => error_response(id, "E_NO_INPUT", msg),
             }

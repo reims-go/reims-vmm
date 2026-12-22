@@ -103,6 +103,7 @@ pub struct LinuxVmConfig {
     pub net: Option<NetConfig>,
     pub enable_rng: bool,
     pub display: Option<(u32, u32)>,
+    pub window: Option<String>,
     pub screenshot_out: Option<PathBuf>,
     pub virtio_transport: VirtioTransportKind,
     pub control: Option<ControlSpec>,
@@ -707,8 +708,8 @@ struct VmControlHandler {
     memory_mib: usize,
     forwards: Vec<BoundPortForward>,
     display: Option<Arc<Mutex<DisplayState>>>,
-    keyboard: Option<VirtioInputInjector>,
-    tablet: Option<VirtioInputInjector>,
+    keyboard: Option<Arc<VirtioInputInjector>>,
+    tablet: Option<Arc<VirtioInputInjector>>,
 }
 
 impl ControlHandler for VmControlHandler {
@@ -787,11 +788,14 @@ impl ControlHandler for VmControlHandler {
         Ok(())
     }
 
-    fn input_pointer(&self, x: u32, y: u32, buttons: u8) -> Result<(), String> {
+    fn input_pointer(&self, x: u32, y: u32, buttons: u8, scroll: i32) -> Result<(), String> {
         let Some(ref tab) = self.tablet else {
             return Err("pointer input device not enabled".to_owned());
         };
         tab.send_pointer(x, y, buttons);
+        if scroll != 0 {
+            tab.send_scroll(scroll);
+        }
         Ok(())
     }
 }
@@ -1685,10 +1689,10 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
     let bus = Arc::new(bus);
     let keyboard_injector = kbd_pending
         .zip(kbd_transport)
-        .map(|(q, t)| VirtioInputInjector::new(q, t));
+        .map(|(q, t)| Arc::new(VirtioInputInjector::new(q, t)));
     let tablet_injector = tablet_pending
         .zip(tablet_transport)
-        .map(|(q, t)| VirtioInputInjector::new(q, t));
+        .map(|(q, t)| Arc::new(VirtioInputInjector::new(q, t)));
 
     let interactive = config.interactive && !stdio_control;
     let console_guard = if interactive {
@@ -1711,8 +1715,8 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         memory_mib: config.memory_mib,
         forwards: bound_forwards.clone(),
         display: display_state.clone(),
-        keyboard: keyboard_injector,
-        tablet: tablet_injector,
+        keyboard: keyboard_injector.clone(),
+        tablet: tablet_injector.clone(),
     });
 
     // Emit initial `ready` event on the first line of stdout whenever `--control` is enabled.
@@ -1871,6 +1875,45 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
             let stop_flag = ctrl.stop_flag();
             scope.spawn(move || {
                 srv.serve(h.as_ref(), &stop_flag);
+            });
+        }
+
+        // 5b. Optional native Win32 display window (when `--window` is enabled).
+        if let (Some(title), Some((win_w, win_h)), Some(d), Some(kb), Some(tab)) = (
+            config.window.as_ref(),
+            config.display,
+            display_state.as_ref(),
+            keyboard_injector.as_ref(),
+            tablet_injector.as_ref(),
+        ) {
+            let win_title = title.clone();
+            let d_win = Arc::clone(d);
+            let kb_win = Arc::clone(kb);
+            let tab_win = Arc::clone(tab);
+            let stop_win = ctrl.stop_flag();
+            let bus_win = Arc::clone(&bus);
+            let ctrl_win = Arc::clone(&ctrl);
+            let mut close_count = 0u8;
+            scope.spawn(move || {
+                crate::display_window::run_display_window(
+                    crate::display_window::DisplayWindowConfig {
+                        title: win_title,
+                        initial_w: win_w,
+                        initial_h: win_h,
+                        display: d_win,
+                        keyboard: kb_win,
+                        tablet: tab_win,
+                        stop: stop_win,
+                        on_close: Box::new(move || {
+                            close_count = close_count.saturating_add(1);
+                            if close_count == 1 {
+                                bus_win.press_power_button();
+                            } else {
+                                ctrl_win.request_stop(VmExitReason::UserEscape);
+                            }
+                        }),
+                    },
+                );
             });
         }
 
