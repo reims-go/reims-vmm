@@ -84,6 +84,9 @@ Options:
   --mac <xx:xx:xx:xx:xx:xx>          Guest MAC address (implies --net; default 52:54:00:12:34:56)
   --port-forward <[127.0.0.1:]h:g>   Forward TCP 127.0.0.1:h -> guest:g (repeatable, implies --net)
   --no-rng                           Disable default virtio-rng entropy device
+  --gpu                              Enable virtio-gpu 2D + virtio-input (default 1280x720, implies PCI)
+  --display <WxH>                    Enable virtio-gpu 2D with custom resolution (e.g. 1280x720)
+  --screenshot-out <path.png>        Save final virtio-gpu framebuffer PNG on VM exit
   --virtio-transport <mmio|pci>      VirtIO transport bus (default: mmio; pci enables PCIe ECAM)
   --control <spec>                   Control Plane RPC v1: 'stdio' or 'pipe:\\\\.\\pipe\\<name>'
   --serial-log <path>                Write/append guest COM1 TX output to file
@@ -103,6 +106,25 @@ Exit codes:
   3  Windows Hypervisor Platform (WHP) unavailable
   10 Guest requested reboot"
     );
+}
+
+fn parse_display(raw: &str) -> Result<(u32, u32), String> {
+    let (w_s, h_s) = raw
+        .split_once('x')
+        .or_else(|| raw.split_once('X'))
+        .ok_or_else(|| format!("invalid --display {raw:?}: expected <W>x<H>, e.g. 1280x720"))?;
+    let w: u32 = w_s
+        .parse()
+        .map_err(|e| format!("invalid --display width {w_s:?}: {e}"))?;
+    let h: u32 = h_s
+        .parse()
+        .map_err(|e| format!("invalid --display height {h_s:?}: {e}"))?;
+    if !(320..=4096).contains(&w) || !(240..=4096).contains(&h) {
+        return Err(format!(
+            "invalid --display {w}x{h}: width must be 320..=4096 and height 240..=4096"
+        ));
+    }
+    Ok((w, h))
 }
 
 fn parse_cpus(raw: &str) -> Result<u8, String> {
@@ -168,6 +190,8 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
     let mut guest_mac = DEFAULT_GUEST_MAC;
     let mut port_forwards: Vec<PortForwardSpec> = Vec::new();
     let mut enable_rng = true;
+    let mut display: Option<(u32, u32)> = None;
+    let mut screenshot_out: Option<PathBuf> = None;
     let mut virtio_transport = VirtioTransportKind::Mmio;
     let mut control: Option<ControlSpec> = None;
     let mut serial_log: Option<PathBuf> = None;
@@ -291,6 +315,24 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
                 enable_net = true;
             }
             "--no-rng" => enable_rng = false,
+            "--gpu" => {
+                if display.is_none() {
+                    display = Some((1280, 720));
+                }
+            }
+            "--display" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| AppError::Cli("--display requires <W>x<H>".to_owned()))?;
+                display = Some(parse_display(raw).map_err(AppError::Cli)?);
+            }
+            "--screenshot-out" => {
+                i += 1;
+                screenshot_out = Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                    AppError::Cli("--screenshot-out requires a path".to_owned())
+                })?));
+            }
             "--virtio-transport" => {
                 i += 1;
                 let raw = args.get(i).ok_or_else(|| {
@@ -527,6 +569,8 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
         cloud_init_iso,
         net: net_cfg,
         enable_rng,
+        display,
+        screenshot_out,
         virtio_transport,
         control,
         serial_log,
@@ -540,11 +584,12 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
     .map_err(AppError::Runtime)?;
 
     eprintln!(
-        "\n[reims-vmm] stopped: reason={:?} elapsed={:.2}s vm_exits={} serial_bytes={}",
+        "\n[reims-vmm] stopped: reason={:?} elapsed={:.2}s vm_exits={} serial_bytes={} display_frames={}",
         report.reason,
         report.elapsed.as_secs_f64(),
         report.exit_count,
-        report.captured_output.len()
+        report.captured_output.len(),
+        report.display_frames
     );
 
     if expect.is_some() && report.reason != vm::VmExitReason::ExpectedMatched {
@@ -629,5 +674,13 @@ mod tests {
         assert!(parse_cpus("0").is_err());
         assert!(parse_cpus("9").is_err());
         assert!(parse_cpus("abc").is_err());
+    }
+
+    #[test]
+    fn validates_display_resolution() {
+        assert_eq!(parse_display("1280x720").unwrap(), (1280, 720));
+        assert_eq!(parse_display("1920X1080").unwrap(), (1920, 1080));
+        assert!(parse_display("100x100").is_err());
+        assert!(parse_display("1280").is_err());
     }
 }

@@ -1,6 +1,8 @@
-//! VirtIO 1.1+ MMIO v2 transport and devices (`virtio-net`, `virtio-blk`, `virtio-rng`).
+//! VirtIO 1.1+ MMIO v2 & Modern PCI transports and devices (`virtio-net`, `virtio-blk`, `virtio-rng`, `virtio-gpu`, `virtio-input`).
 
 pub mod blk;
+pub mod gpu;
+pub mod input;
 pub mod mmio;
 pub mod net;
 pub mod pci;

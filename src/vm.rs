@@ -23,14 +23,16 @@ use crate::boot::{
     BootLayout, CODE64_SELECTOR, DATA_SELECTOR, HIGH_RAM_START, MMIO_HOLE_START, load_linux,
 };
 use crate::control::{
-    self, ControlHandler, ControlSpec, NamedPipeServer, NamedPipeStopper, SharedNamedPipeServer,
-    StatusSnapshot,
+    self, ControlHandler, ControlSpec, DisplayInfoSnapshot, NamedPipeServer, NamedPipeStopper,
+    SharedNamedPipeServer, StatusSnapshot,
 };
 use crate::devices::fw_cfg::FwCfg;
 use crate::devices::ioapic::IoApic;
 use crate::devices::pci::{PCI_ECAM_BASE, PCI_ECAM_SIZE};
 use crate::devices::serial::{COM1_IRQ, Serial16550};
 use crate::devices::virtio::blk::{DiskSpec, VirtioBlk};
+use crate::devices::virtio::gpu::{DisplayState, VirtioGpu};
+use crate::devices::virtio::input::{InputEventQueue, VirtioInput, VirtioInputInjector};
 use crate::devices::virtio::net::{VirtioNet, VirtioNetRxDeliverer};
 use crate::devices::virtio::rng::VirtioRng;
 use crate::devices::virtio::{VirtioDevice, VirtioSlotLayout, VirtioTransportKind};
@@ -100,6 +102,8 @@ pub struct LinuxVmConfig {
     pub cloud_init_iso: Option<Vec<u8>>,
     pub net: Option<NetConfig>,
     pub enable_rng: bool,
+    pub display: Option<(u32, u32)>,
+    pub screenshot_out: Option<PathBuf>,
     pub virtio_transport: VirtioTransportKind,
     pub control: Option<ControlSpec>,
     pub serial_log: Option<PathBuf>,
@@ -118,6 +122,7 @@ pub struct VmRunReport {
     pub elapsed: Duration,
     pub exit_count: u64,
     pub captured_output: String,
+    pub display_frames: u64,
 }
 
 fn check_hr(op: &str, hr: i32) -> Result<(), String> {
@@ -701,6 +706,9 @@ struct VmControlHandler {
     vcpu_count: u8,
     memory_mib: usize,
     forwards: Vec<BoundPortForward>,
+    display: Option<Arc<Mutex<DisplayState>>>,
+    keyboard: Option<VirtioInputInjector>,
+    tablet: Option<VirtioInputInjector>,
 }
 
 impl ControlHandler for VmControlHandler {
@@ -749,6 +757,42 @@ impl ControlHandler for VmControlHandler {
 
     fn stop_reason(&self) -> Option<&'static str> {
         self.ctrl.reason_str()
+    }
+
+    fn display_info(&self) -> Option<DisplayInfoSnapshot> {
+        self.display.as_ref().map(|d| {
+            let st = d.lock().unwrap();
+            DisplayInfoSnapshot {
+                width: st.width,
+                height: st.height,
+                active: st.active,
+                frame_count: st.frame_count,
+            }
+        })
+    }
+
+    fn display_screenshot_png(&self) -> Result<Vec<u8>, String> {
+        let Some(ref d) = self.display else {
+            return Err("display device not enabled".to_owned());
+        };
+        let st = d.lock().unwrap();
+        Ok(st.encode_png())
+    }
+
+    fn input_key(&self, code: u16, pressed: bool) -> Result<(), String> {
+        let Some(ref kb) = self.keyboard else {
+            return Err("keyboard input device not enabled".to_owned());
+        };
+        kb.send_key(code, pressed);
+        Ok(())
+    }
+
+    fn input_pointer(&self, x: u32, y: u32, buttons: u8) -> Result<(), String> {
+        let Some(ref tab) = self.tablet else {
+            return Err("pointer input device not enabled".to_owned());
+        };
+        tab.send_pointer(x, y, buttons);
+        Ok(())
     }
 }
 
@@ -1409,8 +1453,36 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         virtio_pending.push((slot, Box::new(VirtioRng::new())));
     }
 
+    let mut display_state: Option<Arc<Mutex<DisplayState>>> = None;
+    let mut kbd_slot_index: Option<usize> = None;
+    let mut kbd_pending: Option<InputEventQueue> = None;
+    let mut tablet_slot_index: Option<usize> = None;
+    let mut tablet_pending: Option<InputEventQueue> = None;
+    if let Some((w, h)) = config.display {
+        let (gpu, state) = VirtioGpu::new(w, h);
+        let slot = VirtioSlotLayout::for_slot(virtio_pending.len())?;
+        if config.verbose {
+            eprintln!("[reims-vmm] virtio-gpu: {w}x{h} 2D scanout");
+        }
+        display_state = Some(state);
+        virtio_pending.push((slot, Box::new(gpu)));
+
+        let (kbd, kq) = VirtioInput::keyboard();
+        let kslot = VirtioSlotLayout::for_slot(virtio_pending.len())?;
+        kbd_slot_index = Some(virtio_pending.len());
+        kbd_pending = Some(kq);
+        virtio_pending.push((kslot, Box::new(kbd)));
+
+        let (tab, tq) = VirtioInput::tablet();
+        let tslot = VirtioSlotLayout::for_slot(virtio_pending.len())?;
+        tablet_slot_index = Some(virtio_pending.len());
+        tablet_pending = Some(tq);
+        virtio_pending.push((tslot, Box::new(tab)));
+    }
+
     let is_uefi = matches!(config.boot, BootSource::UefiFirmware { .. });
-    let use_pci = is_uefi || config.virtio_transport == VirtioTransportKind::Pci;
+    let use_pci =
+        is_uefi || config.display.is_some() || config.virtio_transport == VirtioTransportKind::Pci;
     let slot_layouts: Vec<VirtioSlotLayout> = if use_pci {
         Vec::new()
     } else {
@@ -1546,7 +1618,11 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
     ))));
 
     let fw_cfg = if let Some(ref fw) = flash_blob {
-        let mut cfg = FwCfg::new(Arc::clone(&ram), config.vcpu_count, true);
+        let mut cfg = FwCfg::new(
+            Arc::clone(&ram),
+            config.vcpu_count,
+            config.display.is_none(),
+        );
         let fw_len = fw.len() as u64;
         let fw_gpa = 0x1_0000_0000u64 - fw_len;
         let mut e820 = vec![
@@ -1581,6 +1657,8 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         config.verbose,
     );
     let mut net_transport = None;
+    let mut kbd_transport = None;
+    let mut tablet_transport = None;
     for (idx, (slot, dev)) in virtio_pending.into_iter().enumerate() {
         let transport = if use_pci {
             let dev_id = dev.device_id();
@@ -1595,10 +1673,22 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
             bus.add_virtio_device(slot, dev, Arc::clone(&ram))
         };
         if net_slot_index == Some(idx) {
-            net_transport = Some(transport);
+            net_transport = Some(Arc::clone(&transport));
+        }
+        if kbd_slot_index == Some(idx) {
+            kbd_transport = Some(Arc::clone(&transport));
+        }
+        if tablet_slot_index == Some(idx) {
+            tablet_transport = Some(transport);
         }
     }
     let bus = Arc::new(bus);
+    let keyboard_injector = kbd_pending
+        .zip(kbd_transport)
+        .map(|(q, t)| VirtioInputInjector::new(q, t));
+    let tablet_injector = tablet_pending
+        .zip(tablet_transport)
+        .map(|(q, t)| VirtioInputInjector::new(q, t));
 
     let interactive = config.interactive && !stdio_control;
     let console_guard = if interactive {
@@ -1620,6 +1710,9 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         vcpu_count: config.vcpu_count,
         memory_mib: config.memory_mib,
         forwards: bound_forwards.clone(),
+        display: display_state.clone(),
+        keyboard: keyboard_injector,
+        tablet: tablet_injector,
     });
 
     // Emit initial `ready` event on the first line of stdout whenever `--control` is enabled.
@@ -1853,11 +1946,42 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         control::emit_stdout_line(&control::format_stopped_event(final_reason.as_str()));
     }
 
+    let display_frames = if let Some(ref d) = display_state {
+        let st = d.lock().unwrap();
+        if let Some(ref out_path) = config.screenshot_out {
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let png = st.encode_png();
+            if let Err(e) = std::fs::write(out_path, &png) {
+                eprintln!(
+                    "[reims-vmm] warning: failed to write screenshot {}: {e}",
+                    out_path.display()
+                );
+            } else {
+                eprintln!(
+                    "[reims-vmm] saved display screenshot: {} ({}x{}, frames={}, {} bytes)",
+                    out_path.display(),
+                    st.width,
+                    st.height,
+                    st.frame_count,
+                    png.len()
+                );
+            }
+        }
+        st.frame_count
+    } else {
+        0
+    };
+
     let output = String::from_utf8_lossy(&captured.lock().unwrap()).into_owned();
     Ok(VmRunReport {
         reason: final_reason,
         elapsed: start.elapsed(),
         exit_count: ctrl.exit_count.load(Ordering::Relaxed),
         captured_output: output,
+        display_frames,
     })
 }

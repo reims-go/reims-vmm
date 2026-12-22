@@ -59,6 +59,15 @@ pub struct StatusSnapshot {
     pub forwards: Vec<BoundPortForward>,
 }
 
+/// Snapshot of live display telemetry returned by `display.info`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DisplayInfoSnapshot {
+    pub width: u32,
+    pub height: u32,
+    pub active: bool,
+    pub frame_count: u64,
+}
+
 /// VM callbacks invoked by the Control Plane dispatcher.
 pub trait ControlHandler: Send + Sync {
     fn status(&self) -> StatusSnapshot;
@@ -67,6 +76,37 @@ pub trait ControlHandler: Send + Sync {
     fn shutdown_force(&self);
     fn serial_write(&self, data: &[u8]);
     fn stop_reason(&self) -> Option<&'static str>;
+    fn display_info(&self) -> Option<DisplayInfoSnapshot> {
+        None
+    }
+    fn display_screenshot_png(&self) -> Result<Vec<u8>, String> {
+        Err("display device not enabled".to_owned())
+    }
+    fn input_key(&self, _code: u16, _pressed: bool) -> Result<(), String> {
+        Err("keyboard input device not enabled".to_owned())
+    }
+    fn input_pointer(&self, _x: u32, _y: u32, _buttons: u8) -> Result<(), String> {
+        Err("pointer input device not enabled".to_owned())
+    }
+}
+
+#[derive(Deserialize)]
+struct ScreenshotParams {
+    path: String,
+}
+
+#[derive(Deserialize)]
+struct InputKeyParams {
+    code: u16,
+    pressed: bool,
+}
+
+#[derive(Deserialize)]
+struct InputPointerParams {
+    x: u32,
+    y: u32,
+    #[serde(default)]
+    buttons: u8,
 }
 
 #[derive(Deserialize)]
@@ -222,6 +262,111 @@ pub fn handle_request_line(line: &str, handler: &dyn ControlHandler) -> String {
         "forward.list" => {
             let forwards = handler.forwards();
             result_response(id, json!({ "forwards": forwards }))
+        }
+        "display.info" => match handler.display_info() {
+            Some(info) => result_response(id, serde_json::to_value(info).unwrap_or(Value::Null)),
+            None => error_response(id, "E_NO_DISPLAY", "display device not enabled"),
+        },
+        "display.screenshot" => {
+            let params_val = match req.params {
+                Some(v) => v,
+                None => {
+                    return error_response(
+                        id,
+                        "E_INVALID_PARAMS",
+                        "display.screenshot requires params.path",
+                    );
+                }
+            };
+            let params: ScreenshotParams = match serde_json::from_value(params_val) {
+                Ok(p) => p,
+                Err(e) => {
+                    return error_response(
+                        id,
+                        "E_INVALID_PARAMS",
+                        format!("invalid display.screenshot params: {e}"),
+                    );
+                }
+            };
+            match handler.display_screenshot_png() {
+                Ok(png) => {
+                    let path = std::path::Path::new(&params.path);
+                    if let Some(parent) = path.parent()
+                        && !parent.as_os_str().is_empty()
+                        && let Err(e) = std::fs::create_dir_all(parent)
+                    {
+                        return error_response(
+                            id,
+                            "E_IO",
+                            format!("failed to create screenshot dir: {e}"),
+                        );
+                    }
+                    if let Err(e) = std::fs::write(path, &png) {
+                        return error_response(
+                            id,
+                            "E_IO",
+                            format!("failed to write screenshot: {e}"),
+                        );
+                    }
+                    result_response(
+                        id,
+                        json!({ "ok": true, "path": params.path, "bytes": png.len() }),
+                    )
+                }
+                Err(msg) => error_response(id, "E_NO_DISPLAY", msg),
+            }
+        }
+        "input.key" => {
+            let params_val = match req.params {
+                Some(v) => v,
+                None => {
+                    return error_response(
+                        id,
+                        "E_INVALID_PARAMS",
+                        "input.key requires params.code and params.pressed",
+                    );
+                }
+            };
+            let params: InputKeyParams = match serde_json::from_value(params_val) {
+                Ok(p) => p,
+                Err(e) => {
+                    return error_response(
+                        id,
+                        "E_INVALID_PARAMS",
+                        format!("invalid input.key params: {e}"),
+                    );
+                }
+            };
+            match handler.input_key(params.code, params.pressed) {
+                Ok(()) => result_response(id, json!({ "ok": true })),
+                Err(msg) => error_response(id, "E_NO_INPUT", msg),
+            }
+        }
+        "input.pointer" => {
+            let params_val = match req.params {
+                Some(v) => v,
+                None => {
+                    return error_response(
+                        id,
+                        "E_INVALID_PARAMS",
+                        "input.pointer requires params.x and params.y",
+                    );
+                }
+            };
+            let params: InputPointerParams = match serde_json::from_value(params_val) {
+                Ok(p) => p,
+                Err(e) => {
+                    return error_response(
+                        id,
+                        "E_INVALID_PARAMS",
+                        format!("invalid input.pointer params: {e}"),
+                    );
+                }
+            };
+            match handler.input_pointer(params.x, params.y, params.buttons) {
+                Ok(()) => result_response(id, json!({ "ok": true })),
+                Err(msg) => error_response(id, "E_NO_INPUT", msg),
+            }
         }
         other => error_response(id, "E_UNKNOWN_METHOD", format!("unknown method: {other}")),
     }
@@ -825,6 +970,26 @@ mod tests {
         let huge = "a".repeat(MAX_LINE_BYTES + 1);
         let r: Value = serde_json::from_str(&handle_request_line(&huge, &h)).unwrap();
         assert_eq!(r["error"]["code"], "E_LINE_TOO_LONG");
+
+        // display & input disabled defaults -> structured error codes
+        let r: Value = serde_json::from_str(&handle_request_line(
+            r#"{"id":8,"method":"display.info"}"#,
+            &h,
+        ))
+        .unwrap();
+        assert_eq!(r["error"]["code"], "E_NO_DISPLAY");
+        let r: Value = serde_json::from_str(&handle_request_line(
+            r#"{"id":9,"method":"input.key","params":{"code":28,"pressed":true}}"#,
+            &h,
+        ))
+        .unwrap();
+        assert_eq!(r["error"]["code"], "E_NO_INPUT");
+        let r: Value = serde_json::from_str(&handle_request_line(
+            r#"{"id":10,"method":"input.pointer","params":{"x":100,"y":200,"buttons":1}}"#,
+            &h,
+        ))
+        .unwrap();
+        assert_eq!(r["error"]["code"], "E_NO_INPUT");
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
