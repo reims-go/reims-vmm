@@ -2,6 +2,7 @@
 
 pub mod acpi_pm;
 pub mod cmos;
+pub mod fw_cfg;
 pub mod ioapic;
 pub mod pci;
 pub mod pit;
@@ -15,8 +16,9 @@ use crate::acpi::{ACPI_SCI_IRQ, PM_TMR_BLK, PM1A_CNT_BLK, PM1A_EVT_BLK, RESET_RE
 use crate::memory::GuestRam;
 use acpi_pm::AcpiPm;
 use cmos::CmosRtc;
+use fw_cfg::{FW_CFG_PORT_DATA, FW_CFG_PORT_DMA_HI, FW_CFG_PORT_DMA_LO, FW_CFG_PORT_SEL, FwCfg};
 use ioapic::{IOAPIC_BASE, IOAPIC_SIZE, IoApic};
-use pci::{PCI_ECAM_BASE, PCI_ECAM_SIZE, PCI_MMIO_BASE, PCI_MMIO_END, PciBus, PciDevice};
+use pci::{PCI_ECAM_BASE, PCI_ECAM_SIZE, PciBus, PciDevice};
 use pit::Pit8254;
 use serial::{COM1_BASE, COM1_END, COM1_IRQ, Serial16550};
 use virtio::mmio::VirtioMmioTransport;
@@ -44,24 +46,34 @@ pub struct DeviceBus {
     cmos: Mutex<CmosRtc>,
     pci_bus: Mutex<PciBus>,
     pci_enabled: bool,
+    fw_cfg: Option<Mutex<FwCfg>>,
+    debugcon_line: Mutex<Vec<u8>>,
+    verbose: bool,
     virtio_slots: Vec<VirtioMmioSlot>,
     action: AtomicU8,
 }
 
 impl DeviceBus {
-    pub fn new_with_pci(
+    pub fn new_with_options(
         serial: Arc<Mutex<Serial16550>>,
         ioapic: Arc<Mutex<IoApic>>,
         pci_enabled: bool,
+        low_ram_bytes: u64,
+        high_ram_bytes: u64,
+        fw_cfg: Option<FwCfg>,
+        verbose: bool,
     ) -> Self {
         Self {
             serial,
             ioapic,
             pit: Mutex::new(Pit8254::new()),
             acpi_pm: Mutex::new(AcpiPm::new()),
-            cmos: Mutex::new(CmosRtc::new()),
+            cmos: Mutex::new(CmosRtc::new_with_memory(low_ram_bytes, high_ram_bytes)),
             pci_bus: Mutex::new(PciBus::new()),
             pci_enabled,
+            fw_cfg: fw_cfg.map(Mutex::new),
+            debugcon_line: Mutex::new(Vec::with_capacity(128)),
+            verbose,
             virtio_slots: Vec::new(),
             action: AtomicU8::new(GuestAction::Continue as u8),
         }
@@ -150,7 +162,18 @@ impl DeviceBus {
             {
                 self.acpi_pm.lock().unwrap().read(p)
             }
-            0x80 => 0, // POST delay port
+            0x80 => 0,                              // POST delay port
+            0x402 if self.fw_cfg.is_some() => 0xE9, // OVMF QEMU debugcon presence byte
+            FW_CFG_PORT_SEL | FW_CFG_PORT_DATA | FW_CFG_PORT_DMA_HI | FW_CFG_PORT_DMA_LO
+                if self.fw_cfg.is_some() =>
+            {
+                self.fw_cfg
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .io_read(port, size)
+            }
             0xCF8 if self.pci_enabled && size == 4 => self.pci_bus.lock().unwrap().io_read_cf8(),
             0xCFC..=0xCFF if self.pci_enabled => self
                 .pci_bus
@@ -206,6 +229,29 @@ impl DeviceBus {
                     self.set_action(GuestAction::PowerOff);
                 }
             }
+            0x402 if self.fw_cfg.is_some() => {
+                if self.verbose {
+                    let b = value as u8;
+                    let mut line = self.debugcon_line.lock().unwrap();
+                    if b == b'\n' {
+                        let s = String::from_utf8_lossy(&line);
+                        eprintln!("[ovmf] {}", s.trim_end_matches('\r'));
+                        line.clear();
+                    } else if line.len() < 512 {
+                        line.push(b);
+                    }
+                }
+            }
+            FW_CFG_PORT_SEL | FW_CFG_PORT_DATA | FW_CFG_PORT_DMA_HI | FW_CFG_PORT_DMA_LO
+                if self.fw_cfg.is_some() =>
+            {
+                self.fw_cfg
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .io_write(port, size, value);
+            }
             0xCF8 if self.pci_enabled && size == 4 => {
                 self.pci_bus.lock().unwrap().io_write_cf8(value);
             }
@@ -237,9 +283,7 @@ impl DeviceBus {
                     .unwrap()
                     .ecam_read(gpa - PCI_ECAM_BASE, size);
             }
-            if (PCI_MMIO_BASE..PCI_MMIO_END).contains(&gpa)
-                && let Some(val) = self.pci_bus.lock().unwrap().mmio_read(gpa, size)
-            {
+            if let Some(val) = self.pci_bus.lock().unwrap().mmio_read(gpa, size) {
                 return val;
             }
         }
@@ -276,9 +320,7 @@ impl DeviceBus {
                     .ecam_write(gpa - PCI_ECAM_BASE, size, value);
                 return;
             }
-            if (PCI_MMIO_BASE..PCI_MMIO_END).contains(&gpa)
-                && self.pci_bus.lock().unwrap().mmio_write(gpa, size, value)
-            {
+            if self.pci_bus.lock().unwrap().mmio_write(gpa, size, value) {
                 return;
             }
         }

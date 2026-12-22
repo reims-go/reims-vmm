@@ -502,6 +502,196 @@ fn align_up(v: u64, align: u64) -> u64 {
     (v + align - 1) & !(align - 1)
 }
 
+/// ACPI table blobs + QEMU `etc/table-loader` script for OVMF UEFI `AcpiPlatformDxe`.
+pub struct AcpiFwCfgBlobs {
+    pub tables: Vec<u8>,
+    pub rsdp: Vec<u8>,
+    pub loader: Vec<u8>,
+}
+
+const LOADER_CMD_ALLOCATE: u32 = 1;
+const LOADER_CMD_ADD_POINTER: u32 = 2;
+const LOADER_CMD_ADD_CHECKSUM: u32 = 3;
+const LOADER_ZONE_HIGH: u8 = 1;
+const LOADER_ZONE_FSEG: u8 = 2;
+
+fn loader_name(name: &str) -> [u8; 56] {
+    let mut out = [0u8; 56];
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(55);
+    out[..n].copy_from_slice(&bytes[..n]);
+    out
+}
+
+fn push_loader_allocate(loader: &mut Vec<u8>, file: &str, align: u32, zone: u8) {
+    let mut cmd = [0u8; 128];
+    cmd[0..4].copy_from_slice(&LOADER_CMD_ALLOCATE.to_le_bytes());
+    cmd[4..60].copy_from_slice(&loader_name(file));
+    cmd[60..64].copy_from_slice(&align.to_le_bytes());
+    cmd[64] = zone;
+    loader.extend_from_slice(&cmd);
+}
+
+fn push_loader_add_pointer(
+    loader: &mut Vec<u8>,
+    dest_file: &str,
+    src_file: &str,
+    offset: u32,
+    size: u8,
+) {
+    let mut cmd = [0u8; 128];
+    cmd[0..4].copy_from_slice(&LOADER_CMD_ADD_POINTER.to_le_bytes());
+    cmd[4..60].copy_from_slice(&loader_name(dest_file));
+    cmd[60..116].copy_from_slice(&loader_name(src_file));
+    cmd[116..120].copy_from_slice(&offset.to_le_bytes());
+    cmd[120] = size;
+    loader.extend_from_slice(&cmd);
+}
+
+fn push_loader_add_checksum(
+    loader: &mut Vec<u8>,
+    file: &str,
+    result_offset: u32,
+    start: u32,
+    length: u32,
+) {
+    let mut cmd = [0u8; 128];
+    cmd[0..4].copy_from_slice(&LOADER_CMD_ADD_CHECKSUM.to_le_bytes());
+    cmd[4..60].copy_from_slice(&loader_name(file));
+    cmd[60..64].copy_from_slice(&result_offset.to_le_bytes());
+    cmd[64..68].copy_from_slice(&start.to_le_bytes());
+    cmd[68..72].copy_from_slice(&length.to_le_bytes());
+    loader.extend_from_slice(&cmd);
+}
+
+/// Builds a minimal 64-byte ACPI FACS (Firmware ACPI Control Structure) required by
+/// OVMF `AcpiTableDxe` when installing a non-HW-reduced FADT via `etc/table-loader`.
+fn build_facs() -> [u8; 64] {
+    let mut facs = [0u8; 64];
+    facs[0..4].copy_from_slice(b"FACS");
+    facs[4..8].copy_from_slice(&64u32.to_le_bytes()); // Length = 64
+    facs[32] = 1; // Version = 1
+    facs
+}
+
+fn build_rsdt(entries: &[u32]) -> Vec<u8> {
+    let mut rsdt = vec![0u8; 36 + entries.len() * 4];
+    fill_sdt_header(&mut rsdt, b"RSDT", 1);
+    for (idx, &addr) in entries.iter().enumerate() {
+        let off = 36 + idx * 4;
+        rsdt[off..off + 4].copy_from_slice(&addr.to_le_bytes());
+    }
+    finalize_sdt(&mut rsdt);
+    rsdt
+}
+
+/// Builds QEMU `fw_cfg` blobs (`etc/acpi/tables`, `etc/acpi/rsdp`, `etc/table-loader`) so
+/// OVMF's `AcpiPlatformDxe` relocates and installs our FACS/DSDT/FADT/MADT/MCFG/RSDT/XSDT/RSDP.
+pub fn build_acpi_fw_cfg_blobs(vcpu_count: u8) -> AcpiFwCfgBlobs {
+    const F_TABLES: &str = "etc/acpi/tables";
+    const F_RSDP: &str = "etc/acpi/rsdp";
+
+    let mut tables = Vec::new();
+
+    // FACS must be 64-byte aligned (placed first at offset 0).
+    let facs_off = 0u32;
+    tables.extend_from_slice(&build_facs());
+
+    let dsdt_off = tables.len() as u32;
+    let dsdt = build_dsdt(&[], true);
+    tables.extend_from_slice(&dsdt);
+    while !tables.len().is_multiple_of(16) {
+        tables.push(0);
+    }
+
+    // FADT stores relative offsets to FACS and DSDT; linker adds base of `etc/acpi/tables`.
+    let fadt_off = tables.len() as u32;
+    let mut fadt = build_fadt(u64::from(dsdt_off));
+    // FIRMWARE_CTRL (offset 36..40) and X_FIRMWARE_CTRL (offset 132..140) -> FACS
+    fadt[36..40].copy_from_slice(&facs_off.to_le_bytes());
+    fadt[132..140].copy_from_slice(&u64::from(facs_off).to_le_bytes());
+    fadt[9] = 0; // checksum filled by ADD_CHECKSUM after pointer patching
+    let fadt_len = fadt.len() as u32;
+    tables.extend_from_slice(&fadt);
+    while !tables.len().is_multiple_of(16) {
+        tables.push(0);
+    }
+
+    let madt_off = tables.len() as u32;
+    let madt = build_madt(vcpu_count);
+    tables.extend_from_slice(&madt);
+    while !tables.len().is_multiple_of(16) {
+        tables.push(0);
+    }
+
+    let mcfg_off = tables.len() as u32;
+    let mcfg = build_mcfg();
+    tables.extend_from_slice(&mcfg);
+    while !tables.len().is_multiple_of(16) {
+        tables.push(0);
+    }
+
+    let rsdt_off = tables.len() as u32;
+    let mut rsdt = build_rsdt(&[fadt_off, madt_off, mcfg_off]);
+    rsdt[9] = 0;
+    let rsdt_len = rsdt.len() as u32;
+    tables.extend_from_slice(&rsdt);
+    while !tables.len().is_multiple_of(16) {
+        tables.push(0);
+    }
+
+    let xsdt_off = tables.len() as u32;
+    let mut xsdt = build_xsdt(&[
+        u64::from(fadt_off),
+        u64::from(madt_off),
+        u64::from(mcfg_off),
+    ]);
+    xsdt[9] = 0;
+    let xsdt_len = xsdt.len() as u32;
+    tables.extend_from_slice(&xsdt);
+
+    // RSDP points both RsdtAddress (+16) and XsdtAddress (+24) into `etc/acpi/tables`.
+    let mut rsdp = build_rsdp(u64::from(xsdt_off));
+    rsdp[16..20].copy_from_slice(&rsdt_off.to_le_bytes());
+    rsdp[8] = 0;
+    rsdp[32] = 0;
+
+    let mut loader = Vec::new();
+    push_loader_allocate(&mut loader, F_TABLES, 64, LOADER_ZONE_HIGH);
+    push_loader_allocate(&mut loader, F_RSDP, 16, LOADER_ZONE_FSEG);
+
+    // Patch FADT->FACS (+36, +132) & FADT->DSDT (+40, +140), then checksum FADT
+    push_loader_add_pointer(&mut loader, F_TABLES, F_TABLES, fadt_off + 36, 4);
+    push_loader_add_pointer(&mut loader, F_TABLES, F_TABLES, fadt_off + 132, 8);
+    push_loader_add_pointer(&mut loader, F_TABLES, F_TABLES, fadt_off + 40, 4);
+    push_loader_add_pointer(&mut loader, F_TABLES, F_TABLES, fadt_off + 140, 8);
+    push_loader_add_checksum(&mut loader, F_TABLES, fadt_off + 9, fadt_off, fadt_len);
+
+    // Patch RSDT entries (+36, +40, +44) and checksum RSDT
+    push_loader_add_pointer(&mut loader, F_TABLES, F_TABLES, rsdt_off + 36, 4);
+    push_loader_add_pointer(&mut loader, F_TABLES, F_TABLES, rsdt_off + 40, 4);
+    push_loader_add_pointer(&mut loader, F_TABLES, F_TABLES, rsdt_off + 44, 4);
+    push_loader_add_checksum(&mut loader, F_TABLES, rsdt_off + 9, rsdt_off, rsdt_len);
+
+    // Patch XSDT entries (+36, +44, +52) and checksum XSDT
+    push_loader_add_pointer(&mut loader, F_TABLES, F_TABLES, xsdt_off + 36, 8);
+    push_loader_add_pointer(&mut loader, F_TABLES, F_TABLES, xsdt_off + 44, 8);
+    push_loader_add_pointer(&mut loader, F_TABLES, F_TABLES, xsdt_off + 52, 8);
+    push_loader_add_checksum(&mut loader, F_TABLES, xsdt_off + 9, xsdt_off, xsdt_len);
+
+    // Patch RSDP->RSDT (+16) & RSDP->XSDT (+24), then recompute v1 & v2 checksums
+    push_loader_add_pointer(&mut loader, F_RSDP, F_TABLES, 16, 4);
+    push_loader_add_pointer(&mut loader, F_RSDP, F_TABLES, 24, 8);
+    push_loader_add_checksum(&mut loader, F_RSDP, 8, 0, 20);
+    push_loader_add_checksum(&mut loader, F_RSDP, 32, 0, 36);
+
+    AcpiFwCfgBlobs {
+        tables,
+        rsdp: rsdp.to_vec(),
+        loader,
+    }
+}
+
 /// Writes RSDP, XSDT, FADT, DSDT, MADT, and optional MCFG into guest memory starting at `RSDP_GPA`.
 /// Returns `RSDP_GPA`.
 pub fn write_acpi_tables(

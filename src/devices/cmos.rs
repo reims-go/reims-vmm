@@ -7,14 +7,18 @@ pub struct CmosRtc {
     index: u8,
     reg_a: u8,
     reg_b: u8,
+    low_ram_bytes: u64,
+    high_ram_bytes: u64,
 }
 
 impl CmosRtc {
-    pub fn new() -> Self {
+    pub fn new_with_memory(low_ram_bytes: u64, high_ram_bytes: u64) -> Self {
         Self {
             index: 0,
             reg_a: 0x26, // 32.768 kHz time base, 1024 Hz rate
             reg_b: 0x02, // 24-hour mode, BCD format
+            low_ram_bytes,
+            high_ram_bytes,
         }
     }
 
@@ -55,6 +59,33 @@ impl CmosRtc {
             0x0B => self.reg_b,
             0x0C => 0x00,
             0x0D => 0x80, // Valid RAM & time
+            // Base memory (640 KiB = 0x0280)
+            0x15 => 0x80,
+            0x16 => 0x02,
+            // Extended memory up to 64 MiB in KiB (1 MiB .. min(low_ram, 64 MiB))
+            0x17 | 0x30 => {
+                let ext_kib = (self.low_ram_bytes.min(64 << 20).saturating_sub(1 << 20) >> 10)
+                    .min(0xFFFF) as u16;
+                (ext_kib & 0xFF) as u8
+            }
+            0x18 | 0x31 => {
+                let ext_kib = (self.low_ram_bytes.min(64 << 20).saturating_sub(1 << 20) >> 10)
+                    .min(0xFFFF) as u16;
+                (ext_kib >> 8) as u8
+            }
+            // Extended memory above 16 MiB below 4 GiB in 64 KiB blocks (used by OVMF)
+            0x34 => {
+                let blocks = (self.low_ram_bytes.saturating_sub(16 << 20) >> 16).min(0xFFFF) as u16;
+                (blocks & 0xFF) as u8
+            }
+            0x35 => {
+                let blocks = (self.low_ram_bytes.saturating_sub(16 << 20) >> 16).min(0xFFFF) as u16;
+                (blocks >> 8) as u8
+            }
+            // Memory above 4 GiB in 64 KiB blocks (24-bit, used by OVMF)
+            0x5B => ((self.high_ram_bytes >> 16) & 0xFF) as u8,
+            0x5C => ((self.high_ram_bytes >> 24) & 0xFF) as u8,
+            0x5D => ((self.high_ram_bytes >> 32) & 0xFF) as u8,
             _ => 0x00,
         }
     }
@@ -62,7 +93,7 @@ impl CmosRtc {
 
 impl Default for CmosRtc {
     fn default() -> Self {
-        Self::new()
+        Self::new_with_memory(0, 0)
     }
 }
 

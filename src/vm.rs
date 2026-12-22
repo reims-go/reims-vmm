@@ -18,6 +18,7 @@ use windows_sys::Win32::System::Console::{
 };
 use windows_sys::Win32::System::Hypervisor::*;
 
+use crate::acpi::build_acpi_fw_cfg_blobs;
 use crate::boot::{
     BootLayout, CODE64_SELECTOR, DATA_SELECTOR, HIGH_RAM_START, MMIO_HOLE_START, load_linux,
 };
@@ -25,7 +26,9 @@ use crate::control::{
     self, ControlHandler, ControlSpec, NamedPipeServer, NamedPipeStopper, SharedNamedPipeServer,
     StatusSnapshot,
 };
+use crate::devices::fw_cfg::FwCfg;
 use crate::devices::ioapic::IoApic;
+use crate::devices::pci::{PCI_ECAM_BASE, PCI_ECAM_SIZE};
 use crate::devices::serial::{COM1_IRQ, Serial16550};
 use crate::devices::virtio::blk::{DiskSpec, VirtioBlk};
 use crate::devices::virtio::net::{VirtioNet, VirtioNetRxDeliverer};
@@ -75,11 +78,22 @@ pub struct ScriptedInput {
     pub bytes: Vec<u8>,
 }
 
-/// Configuration for booting a Linux guest.
+/// Boot mode selected for the VM: direct Linux bzImage or UEFI firmware (OVMF).
+pub enum BootSource {
+    DirectLinux {
+        bzimage: Vec<u8>,
+        initrd: Option<Vec<u8>>,
+        cmdline: String,
+    },
+    UefiFirmware {
+        code: Vec<u8>,
+        vars: Option<Vec<u8>>,
+    },
+}
+
+/// Configuration for booting a Linux or UEFI guest.
 pub struct LinuxVmConfig {
-    pub bzimage: Vec<u8>,
-    pub initrd: Option<Vec<u8>>,
-    pub cmdline: String,
+    pub boot: BootSource,
     pub memory_mib: usize,
     pub vcpu_count: u8,
     pub disks: Vec<DiskSpec>,
@@ -150,12 +164,15 @@ impl Drop for VcpuEmulator {
     }
 }
 
-/// Owned handle to a WHP partition + mapped `GuestRam` + vCPUs `0..vcpu_count`.
+/// Owned handle to a WHP partition + mapped `GuestRam` + optional UEFI flash + vCPUs `0..vcpu_count`.
 struct WhpPartition {
     handle: WHV_PARTITION_HANDLE,
     ram: Option<Arc<GuestRam>>,
+    flash: Option<Arc<GuestRam>>,
     mapped_low: u64,
     mapped_high: u64,
+    mapped_flash_gpa: u64,
+    mapped_flash_size: u64,
     vcpus_created: u32,
 }
 
@@ -169,8 +186,11 @@ impl WhpPartition {
         Ok(Self {
             handle,
             ram: None,
+            flash: None,
             mapped_low: 0,
             mapped_high: 0,
+            mapped_flash_gpa: 0,
+            mapped_flash_size: 0,
             vcpus_created: 0,
         })
     }
@@ -178,7 +198,8 @@ impl WhpPartition {
     fn setup(
         &mut self,
         ram: Arc<GuestRam>,
-        layout: &BootLayout,
+        layout: Option<&BootLayout>,
+        flash_bytes: Option<&[u8]>,
         vcpu_count: u8,
     ) -> Result<(), String> {
         let h = self.handle;
@@ -267,6 +288,27 @@ impl WhpPartition {
                 self.mapped_high = high_size;
             }
 
+            if let Some(fw) = flash_bytes {
+                let fw_len = fw.len() as u64;
+                if fw_len == 0 || !fw_len.is_multiple_of(4096) || fw_len > (16 << 20) {
+                    return Err(format!(
+                        "UEFI firmware image size {fw_len} must be 4 KiB-aligned and <= 16 MiB"
+                    ));
+                }
+                let fw_gpa = 0x1_0000_0000u64 - fw_len;
+                let mut fw_mem = GuestMemory::new(fw.len())?;
+                fw_mem.write_bytes(0, fw)?;
+                let fw_ram = fw_mem.into_ram();
+                let fw_ptr = fw_ram.as_ptr();
+                self.flash = Some(fw_ram);
+                check_hr(
+                    "map UEFI firmware flash",
+                    WHvMapGpaRange(h, fw_ptr.cast(), fw_gpa, fw_len, flags),
+                )?;
+                self.mapped_flash_gpa = fw_gpa;
+                self.mapped_flash_size = fw_len;
+            }
+
             for vp in 0..proc_count {
                 check_hr(
                     &format!("create vCPU {vp}"),
@@ -277,12 +319,65 @@ impl WhpPartition {
         }
 
         // WHP initializes each vCPU's LAPIC ID to `vp_index` upon creation.
-        // Configure BSP in 64-bit long mode and place APs into StartupSuspend (Wait-for-SIPI).
-        self.init_vcpu_long_mode(0, layout)?;
+        if let Some(linux_layout) = layout {
+            self.init_vcpu_long_mode(0, linux_layout)?;
+        } else {
+            self.init_vcpu_uefi_reset(0)?;
+        }
         for vp in 1..proc_count {
             self.init_ap_startup_suspend(vp)?;
         }
         Ok(())
+    }
+
+    /// Initializes BSP vCPU 0 to the standard x86 16-bit Real Mode reset vector
+    /// (`CS.Base = 0xFFFF_0000`, `CS.Selector = 0xF000`, `RIP = 0xFFF0` -> `0xFFFF_FFF0`).
+    fn init_vcpu_uefi_reset(&self, vp_index: u32) -> Result<(), String> {
+        let cs = WHV_X64_SEGMENT_REGISTER {
+            Base: 0xFFFF_0000,
+            Limit: 0xFFFF,
+            Selector: 0xF000,
+            // Type=0xB (exec/read/accessed), S=1, DPL=0, P=1, 16-bit
+            Anonymous: WHV_X64_SEGMENT_REGISTER_0 { Attributes: 0x009B },
+        };
+        let data = WHV_X64_SEGMENT_REGISTER {
+            Base: 0,
+            Limit: 0xFFFF,
+            Selector: 0,
+            // Type=0x3 (read/write/accessed), S=1, DPL=0, P=1, 16-bit
+            Anonymous: WHV_X64_SEGMENT_REGISTER_0 { Attributes: 0x0093 },
+        };
+        let names = [
+            WHvX64RegisterCr0,
+            WHvX64RegisterCr3,
+            WHvX64RegisterCr4,
+            WHvX64RegisterEfer,
+            WHvX64RegisterCs,
+            WHvX64RegisterDs,
+            WHvX64RegisterEs,
+            WHvX64RegisterFs,
+            WHvX64RegisterGs,
+            WHvX64RegisterSs,
+            WHvX64RegisterRip,
+            WHvX64RegisterRsp,
+            WHvX64RegisterRflags,
+        ];
+        let values = [
+            WHV_REGISTER_VALUE { Reg64: 0x0000_0010 }, // CR0.ET
+            WHV_REGISTER_VALUE { Reg64: 0 },
+            WHV_REGISTER_VALUE { Reg64: 0 },
+            WHV_REGISTER_VALUE { Reg64: 0 },
+            WHV_REGISTER_VALUE { Segment: cs },
+            WHV_REGISTER_VALUE { Segment: data },
+            WHV_REGISTER_VALUE { Segment: data },
+            WHV_REGISTER_VALUE { Segment: data },
+            WHV_REGISTER_VALUE { Segment: data },
+            WHV_REGISTER_VALUE { Segment: data },
+            WHV_REGISTER_VALUE { Reg64: 0xFFF0 },
+            WHV_REGISTER_VALUE { Reg64: 0 },
+            WHV_REGISTER_VALUE { Reg64: 0x2 },
+        ];
+        self.set_registers(vp_index, &names, &values)
     }
 
     fn init_vcpu_long_mode(&self, vp_index: u32, layout: &BootLayout) -> Result<(), String> {
@@ -465,6 +560,13 @@ impl WhpPartition {
                     WHvDeleteVirtualProcessor(self.handle, vp),
                 )?;
                 self.vcpus_created = vp;
+            }
+            if self.mapped_flash_size > 0 {
+                check_hr(
+                    "unmap UEFI flash",
+                    WHvUnmapGpaRange(self.handle, self.mapped_flash_gpa, self.mapped_flash_size),
+                )?;
+                self.mapped_flash_size = 0;
             }
             if self.mapped_high > 0 {
                 check_hr(
@@ -664,6 +766,7 @@ struct EmuContext<'a> {
     partition: WHV_PARTITION_HANDLE,
     vp_index: u32,
     bus: &'a DeviceBus,
+    ram: &'a GuestRam,
 }
 
 unsafe extern "system" fn emu_io_port_cb(
@@ -686,17 +789,35 @@ unsafe extern "system" fn emu_memory_cb(
     context: *const c_void,
     mem_access: *mut WHV_EMULATOR_MEMORY_ACCESS_INFO,
 ) -> i32 {
-    // SAFETY: `context` points to a valid `EmuContext` for the duration of `TryMmioEmulation`.
+    // SAFETY: `context` points to a valid `EmuContext` for the duration of `TryMmio/TryIoEmulation`.
     let ctx = unsafe { &*(context as *const EmuContext<'_>) };
     let access = unsafe { &mut *mem_access };
     let size = access.AccessSize.min(8);
+    let n = usize::from(size);
+    // String I/O instructions (`REP INSB`/`OUTSB`, used by OVMF `IoReadFifo8` for `fw_cfg`)
+    // invoke `emu_memory_cb` to access guest RAM at `[RDI]`/`[RSI]`. Route RAM GPAs directly
+    // to `GuestRam` and everything else (MMIO hole, IOAPIC, PCI BARs, ECAM) to `DeviceBus`.
     if access.Direction == 0 {
+        if ctx
+            .ram
+            .read_gpa(access.GpaAddress, &mut access.Data[..n])
+            .is_ok()
+        {
+            return 0;
+        }
         let val = ctx.bus.mmio_read(access.GpaAddress, size);
         let bytes = val.to_le_bytes();
-        access.Data[..usize::from(size)].copy_from_slice(&bytes[..usize::from(size)]);
+        access.Data[..n].copy_from_slice(&bytes[..n]);
     } else {
+        if ctx
+            .ram
+            .write_gpa(access.GpaAddress, &access.Data[..n])
+            .is_ok()
+        {
+            return 0;
+        }
         let mut bytes = [0u8; 8];
-        bytes[..usize::from(size)].copy_from_slice(&access.Data[..usize::from(size)]);
+        bytes[..n].copy_from_slice(&access.Data[..n]);
         ctx.bus
             .mmio_write(access.GpaAddress, size, u64::from_le_bytes(bytes));
     }
@@ -975,6 +1096,7 @@ fn run_vcpu_loop(
                     partition: partition.handle,
                     vp_index,
                     bus,
+                    ram: partition.ram.as_deref().unwrap(),
                 };
                 let mut status = WHV_EMULATOR_STATUS::default();
                 let hr = unsafe {
@@ -1005,6 +1127,7 @@ fn run_vcpu_loop(
                     partition: partition.handle,
                     vp_index,
                     bus,
+                    ram: partition.ram.as_deref().unwrap(),
                 };
                 let mut status = WHV_EMULATOR_STATUS::default();
                 let hr = unsafe {
@@ -1286,7 +1409,8 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         virtio_pending.push((slot, Box::new(VirtioRng::new())));
     }
 
-    let use_pci = config.virtio_transport == VirtioTransportKind::Pci;
+    let is_uefi = matches!(config.boot, BootSource::UefiFirmware { .. });
+    let use_pci = is_uefi || config.virtio_transport == VirtioTransportKind::Pci;
     let slot_layouts: Vec<VirtioSlotLayout> = if use_pci {
         Vec::new()
     } else {
@@ -1297,38 +1421,72 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         .memory_mib
         .checked_mul(1024 * 1024)
         .ok_or_else(|| "memory_mib overflow".to_owned())?;
+    let low_ram_bytes = (mem_bytes as u64).min(MMIO_HOLE_START);
+    let high_ram_bytes = (mem_bytes as u64).saturating_sub(MMIO_HOLE_START);
     let mut mem = GuestMemory::new(mem_bytes)?;
-    let layout = load_linux(
-        &mut mem,
-        &config.bzimage,
-        config.initrd.as_deref(),
-        &config.cmdline,
-        config.vcpu_count,
-        &slot_layouts,
-        use_pci,
-    )?;
 
-    if config.verbose {
-        eprintln!(
-            "[reims-vmm] boot layout: cpus={} proto={:#06x} entry={:#x} kernel={:#x} ({} B) \
-             initrd={:#x} ({} B) rsdp={:#x} ram={} MiB virtio_devices={}",
-            config.vcpu_count,
-            layout.protocol_version,
-            layout.entry_rip,
-            layout.kernel_gpa,
-            layout.kernel_payload_len,
-            layout.initrd_gpa,
-            layout.initrd_len,
-            layout.rsdp_gpa,
-            config.memory_mib,
-            slot_layouts.len()
-        );
-    }
+    let (layout_opt, flash_blob) = match config.boot {
+        BootSource::DirectLinux {
+            ref bzimage,
+            ref initrd,
+            ref cmdline,
+        } => {
+            let layout = load_linux(
+                &mut mem,
+                bzimage,
+                initrd.as_deref(),
+                cmdline,
+                config.vcpu_count,
+                &slot_layouts,
+                use_pci,
+            )?;
+            if config.verbose {
+                eprintln!(
+                    "[reims-vmm] boot layout: cpus={} proto={:#06x} entry={:#x} kernel={:#x} ({} B) \
+                     initrd={:#x} ({} B) rsdp={:#x} ram={} MiB virtio_devices={}",
+                    config.vcpu_count,
+                    layout.protocol_version,
+                    layout.entry_rip,
+                    layout.kernel_gpa,
+                    layout.kernel_payload_len,
+                    layout.initrd_gpa,
+                    layout.initrd_len,
+                    layout.rsdp_gpa,
+                    config.memory_mib,
+                    slot_layouts.len()
+                );
+            }
+            (Some(layout), None)
+        }
+        BootSource::UefiFirmware { ref code, ref vars } => {
+            let mut combined = Vec::with_capacity(vars.as_ref().map_or(0, Vec::len) + code.len());
+            if let Some(v) = vars {
+                combined.extend_from_slice(v);
+            }
+            combined.extend_from_slice(code);
+            if config.verbose {
+                let fw_gpa = 0x1_0000_0000u64.saturating_sub(combined.len() as u64);
+                eprintln!(
+                    "[reims-vmm] UEFI boot: cpus={} ram={} MiB flash={:#x}..0x100000000 ({} B)",
+                    config.vcpu_count,
+                    config.memory_mib,
+                    fw_gpa,
+                    combined.len()
+                );
+            }
+            (None, Some(combined))
+        }
+    };
 
     // Seal `GuestMemory` into shared `Arc<GuestRam>` before starting any vCPU.
     let ram = mem.into_ram();
     let mut partition = WhpPartition::create()?;
-    partition.setup(Arc::clone(&ram), &layout, config.vcpu_count)?;
+    partition.setup(
+        Arc::clone(&ram),
+        layout_opt.as_ref(),
+        flash_blob.as_deref(),
+        config.vcpu_count,
+    )?;
 
     let partition_handle = partition.handle;
     let pipe_stopper = named_pipe_server.as_ref().map(|s| s.stopper());
@@ -1387,7 +1545,41 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         },
     ))));
 
-    let mut bus = DeviceBus::new_with_pci(Arc::clone(&serial), Arc::clone(&ioapic), use_pci);
+    let fw_cfg = if let Some(ref fw) = flash_blob {
+        let mut cfg = FwCfg::new(Arc::clone(&ram), config.vcpu_count, true);
+        let fw_len = fw.len() as u64;
+        let fw_gpa = 0x1_0000_0000u64 - fw_len;
+        let mut e820 = vec![
+            (0x0000_0000u64, 0x0009_FC00u64, 1u32), // low usable RAM
+            (0x0009_FC00u64, 0x0000_0400u64, 2u32), // EBDA reserved
+            (0x000E_0000u64, 0x0002_0000u64, 2u32), // BIOS/ACPI reserved
+            (0x0010_0000u64, low_ram_bytes - 0x0010_0000, 1u32), // main low RAM
+            (PCI_ECAM_BASE, PCI_ECAM_SIZE, 2u32),   // PCIe ECAM reserved
+            (fw_gpa, fw_len, 2u32),                 // OVMF flash reserved
+        ];
+        if high_ram_bytes > 0 {
+            e820.push((HIGH_RAM_START, high_ram_bytes, 1u32));
+        }
+        cfg.add_e820(&e820);
+        let acpi_blobs = build_acpi_fw_cfg_blobs(config.vcpu_count);
+        cfg.add_file("etc/acpi/tables", acpi_blobs.tables);
+        cfg.add_file("etc/acpi/rsdp", acpi_blobs.rsdp);
+        cfg.add_file("etc/table-loader", acpi_blobs.loader);
+        cfg.add_file("opt/ovmf/X-PciMmio64Mb", b"0\0".to_vec());
+        Some(cfg)
+    } else {
+        None
+    };
+
+    let mut bus = DeviceBus::new_with_options(
+        Arc::clone(&serial),
+        Arc::clone(&ioapic),
+        use_pci,
+        low_ram_bytes,
+        high_ram_bytes,
+        fw_cfg,
+        config.verbose,
+    );
     let mut net_transport = None;
     for (idx, (slot, dev)) in virtio_pending.into_iter().enumerate() {
         let transport = if use_pci {

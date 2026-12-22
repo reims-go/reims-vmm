@@ -2,6 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::acpi::PM1A_EVT_BLK;
+
 /// PCIe Enhanced Configuration Access Mechanism (ECAM) physical base (256 MiB window).
 pub const PCI_ECAM_BASE: u64 = 0xE000_0000;
 pub const PCI_ECAM_SIZE: u64 = 0x1000_0000;
@@ -75,6 +77,9 @@ impl PciHostBridge {
         // Subsystem Vendor/Device ID
         config[0x2C..0x2E].copy_from_slice(&0x1AF4u16.to_le_bytes());
         config[0x2E..0x30].copy_from_slice(&0x1100u16.to_le_bytes());
+        // Q35 PCIEXBAR (0x60..0x68): ECAM base | Enable(1) for 256 MiB window
+        let pciexbar = PCI_ECAM_BASE | 1;
+        config[0x60..0x68].copy_from_slice(&pciexbar.to_le_bytes());
         Self { config }
     }
 }
@@ -101,6 +106,46 @@ impl PciDevice for PciHostBridge {
     }
 }
 
+/// ICH9-compatible LPC/ISA Bridge at Bus 0, Device 31 (0x1F), Function 0 (`8086:2918`).
+/// Required by OVMF Q35 `PlatformPei` to locate the ACPI PM base (`0x40`) and ACPI enable (`0x44`).
+pub struct PciIch9Lpc {
+    config: [u8; 256],
+}
+
+impl PciIch9Lpc {
+    pub fn new() -> Self {
+        let mut config = [0u8; 256];
+        config[0x00..0x02].copy_from_slice(&0x8086u16.to_le_bytes());
+        config[0x02..0x04].copy_from_slice(&0x2918u16.to_le_bytes());
+        config[0x04..0x06].copy_from_slice(&0x0007u16.to_le_bytes());
+        // Class 0x06 (Bridge), Subclass 0x01 (ISA Bridge)
+        config[0x0B] = 0x06;
+        config[0x0A] = 0x01;
+        config[0x0E] = 0x00;
+        // PMBASE (0x40): PM1A_EVT_BLK | I/O space indicator bit 0
+        let pmbase = u32::from(PM1A_EVT_BLK) | 1;
+        config[0x40..0x44].copy_from_slice(&pmbase.to_le_bytes());
+        // ACPI_CNTL (0x44): ACPI_EN = 0x80
+        config[0x44] = 0x80;
+        Self { config }
+    }
+}
+
+impl PciDevice for PciIch9Lpc {
+    fn config_read(&self, offset: u16, size: u8) -> u32 {
+        if usize::from(offset) >= self.config.len() {
+            return 0;
+        }
+        read_config_bytes(&self.config, offset, size)
+    }
+
+    fn config_write(&mut self, offset: u16, size: u8, value: u32) {
+        if (0x04..0x06).contains(&offset) || (0x40..0x100).contains(&offset) {
+            write_config_bytes(&mut self.config, offset, size, value);
+        }
+    }
+}
+
 struct PciSlot {
     device_num: u8,
     device: Arc<Mutex<dyn PciDevice>>,
@@ -117,12 +162,19 @@ pub struct PciBus {
 impl PciBus {
     pub fn new() -> Self {
         let host_bridge: Arc<Mutex<dyn PciDevice>> = Arc::new(Mutex::new(PciHostBridge::new()));
+        let lpc_bridge: Arc<Mutex<dyn PciDevice>> = Arc::new(Mutex::new(PciIch9Lpc::new()));
         Self {
             config_address: 0,
-            slots: vec![PciSlot {
-                device_num: 0,
-                device: host_bridge,
-            }],
+            slots: vec![
+                PciSlot {
+                    device_num: 0,
+                    device: host_bridge,
+                },
+                PciSlot {
+                    device_num: 0x1F,
+                    device: lpc_bridge,
+                },
+            ],
             next_slot: 1,
             next_bar_gpa: PCI_MMIO_BASE,
         }

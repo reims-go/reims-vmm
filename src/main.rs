@@ -66,7 +66,9 @@ fn print_usage() {
       Boot an x86_64 Linux bzImage directly on WHP with serial console on COM1.
 
 Options:
-  --kernel <path>                    Path to Linux bzImage (required)
+  --kernel <path>                    Path to Linux bzImage (required unless --firmware-code is set)
+  --firmware-code <path>             Path to UEFI firmware code (e.g. OVMF_CODE_4M.fd or OVMF.fd)
+  --firmware-vars <path>             Optional UEFI NVRAM vars file (e.g. OVMF_VARS_4M.fd)
   --initrd <path>                    Path to initial ramdisk (optional, e.g. initrd.gz)
   --bootconfig <path>                Append Linux/Android bootconfig file to initrd
   --bootconfig-param <line>          Append one bootconfig line (repeatable, e.g. k = v)
@@ -150,6 +152,8 @@ fn unescape_input(raw: &str) -> Result<Vec<u8>, String> {
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
     let mut kernel_path: Option<PathBuf> = None;
+    let mut firmware_code_path: Option<PathBuf> = None;
+    let mut firmware_vars_path: Option<PathBuf> = None;
     let mut initrd_path: Option<PathBuf> = None;
     let mut bootconfig_path: Option<PathBuf> = None;
     let mut bootconfig_params: Vec<String> = Vec::new();
@@ -183,6 +187,20 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
                 kernel_path =
                     Some(PathBuf::from(args.get(i).ok_or_else(|| {
                         AppError::Cli("--kernel requires a path".to_owned())
+                    })?));
+            }
+            "--firmware-code" => {
+                i += 1;
+                firmware_code_path =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        AppError::Cli("--firmware-code requires a path".to_owned())
+                    })?));
+            }
+            "--firmware-vars" => {
+                i += 1;
+                firmware_vars_path =
+                    Some(PathBuf::from(args.get(i).ok_or_else(|| {
+                        AppError::Cli("--firmware-vars requires a path".to_owned())
                     })?));
             }
             "--initrd" => {
@@ -363,8 +381,16 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
         i += 1;
     }
 
-    let kernel_path =
-        kernel_path.ok_or_else(|| AppError::Cli("--kernel is required".to_owned()))?;
+    if kernel_path.is_some() && firmware_code_path.is_some() {
+        return Err(AppError::Cli(
+            "--kernel and --firmware-code are mutually exclusive".to_owned(),
+        ));
+    }
+    if kernel_path.is_none() && firmware_code_path.is_none() {
+        return Err(AppError::Cli(
+            "either --kernel or --firmware-code is required".to_owned(),
+        ));
+    }
 
     let mut scripted_inputs = Vec::with_capacity(pending_sends.len());
     for (pat, txt) in pending_sends {
@@ -375,43 +401,69 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
         });
     }
 
-    // Check WHP availability before loading large kernel/initrd blobs into memory.
+    // Check WHP availability before loading large kernel/initrd/firmware blobs into memory.
     whp::ensure_whp_available().map_err(AppError::WhpUnavailable)?;
 
-    let bzimage = fs::read(&kernel_path).map_err(|e| {
-        AppError::Runtime(format!(
-            "failed to read kernel {}: {e}",
-            kernel_path.display()
-        ))
-    })?;
-    let mut initrd = match initrd_path {
-        Some(p) => Some(fs::read(&p).map_err(|e| {
-            AppError::Runtime(format!("failed to read initrd {}: {e}", p.display()))
-        })?),
-        None => None,
-    };
+    let boot = if let Some(fw_code_path) = firmware_code_path {
+        let code = fs::read(&fw_code_path).map_err(|e| {
+            AppError::Runtime(format!(
+                "failed to read --firmware-code {}: {e}",
+                fw_code_path.display()
+            ))
+        })?;
+        let vars = match firmware_vars_path {
+            Some(ref p) => Some(fs::read(p).map_err(|e| {
+                AppError::Runtime(format!(
+                    "failed to read --firmware-vars {}: {e}",
+                    p.display()
+                ))
+            })?),
+            None => None,
+        };
+        vm::BootSource::UefiFirmware { code, vars }
+    } else {
+        let kernel_path = kernel_path.unwrap();
+        let bzimage = fs::read(&kernel_path).map_err(|e| {
+            AppError::Runtime(format!(
+                "failed to read kernel {}: {e}",
+                kernel_path.display()
+            ))
+        })?;
+        let mut initrd = match initrd_path {
+            Some(p) => Some(fs::read(&p).map_err(|e| {
+                AppError::Runtime(format!("failed to read initrd {}: {e}", p.display()))
+            })?),
+            None => None,
+        };
 
-    if bootconfig_path.is_some() || !bootconfig_params.is_empty() {
-        let mut bc_text = String::new();
-        if let Some(p) = bootconfig_path {
-            let file_text = fs::read_to_string(&p).map_err(|e| {
-                AppError::Runtime(format!("failed to read --bootconfig {}: {e}", p.display()))
-            })?;
-            bc_text.push_str(&file_text);
-            if !bc_text.is_empty() && !bc_text.ends_with('\n') {
+        if bootconfig_path.is_some() || !bootconfig_params.is_empty() {
+            let mut bc_text = String::new();
+            if let Some(p) = bootconfig_path {
+                let file_text = fs::read_to_string(&p).map_err(|e| {
+                    AppError::Runtime(format!("failed to read --bootconfig {}: {e}", p.display()))
+                })?;
+                bc_text.push_str(&file_text);
+                if !bc_text.is_empty() && !bc_text.ends_with('\n') {
+                    bc_text.push('\n');
+                }
+            }
+            for line in bootconfig_params {
+                bc_text.push_str(&line);
                 bc_text.push('\n');
             }
+            let base_initrd = initrd.take().unwrap_or_default();
+            initrd = Some(
+                android_bootconfig::append_bootconfig(&base_initrd, &bc_text)
+                    .map_err(AppError::Cli)?,
+            );
+            cmdline = android_bootconfig::ensure_cmdline_bootconfig(&cmdline);
         }
-        for line in bootconfig_params {
-            bc_text.push_str(&line);
-            bc_text.push('\n');
+        vm::BootSource::DirectLinux {
+            bzimage,
+            initrd,
+            cmdline,
         }
-        let base_initrd = initrd.take().unwrap_or_default();
-        initrd = Some(
-            android_bootconfig::append_bootconfig(&base_initrd, &bc_text).map_err(AppError::Cli)?,
-        );
-        cmdline = android_bootconfig::ensure_cmdline_bootconfig(&cmdline);
-    }
+    };
 
     let cloud_init_iso = if ci_user_data_path.is_some()
         || ci_meta_data_path.is_some()
@@ -468,9 +520,7 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
         && expect.is_none()
         && scripted_inputs.is_empty();
     let report = vm::run_linux_vm(vm::LinuxVmConfig {
-        bzimage,
-        initrd,
-        cmdline,
+        boot,
         memory_mib,
         vcpu_count,
         disks,
