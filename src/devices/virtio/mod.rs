@@ -3,6 +3,7 @@
 pub mod blk;
 pub mod mmio;
 pub mod net;
+pub mod pci;
 pub mod queue;
 pub mod rng;
 
@@ -25,6 +26,22 @@ pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
 pub const VIRTIO_ID_NET: u32 = 1;
 pub const VIRTIO_ID_BLOCK: u32 = 2;
 pub const VIRTIO_ID_RNG: u32 = 4;
+pub const VIRTIO_ID_GPU: u32 = 16;
+pub const VIRTIO_ID_INPUT: u32 = 18;
+
+/// Transport selected for VirtIO devices (`mmio` for M3 direct boot, `pci` for M4+ PCIe/UEFI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VirtioTransportKind {
+    #[default]
+    Mmio,
+    Pci,
+}
+
+/// Transport-agnostic handle allowing async device workers (e.g. `virtio-net` RX thread)
+/// to trigger RX virtqueue draining regardless of whether MMIO or PCI transport is active.
+pub trait VirtioRxSink: Send + Sync {
+    fn drain_rx_queue(&self, queue_idx: usize);
+}
 
 /// Transport-independent backend interface implemented by concrete VirtIO devices
 /// (`virtio-net`, `virtio-blk`, `virtio-rng`, ...), reusable across MMIO and future PCI transports.

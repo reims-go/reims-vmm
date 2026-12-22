@@ -6,9 +6,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::devices::virtio::mmio::VirtioMmioTransport;
 use crate::devices::virtio::queue::Descriptor;
-use crate::devices::virtio::{VIRTIO_F_VERSION_1, VIRTIO_ID_NET, VirtioDevice};
+use crate::devices::virtio::{VIRTIO_F_VERSION_1, VIRTIO_ID_NET, VirtioDevice, VirtioRxSink};
 use crate::memory::GuestRam;
 
 const QUEUE_RX: usize = 0;
@@ -41,14 +40,14 @@ pub type RxPendingQueue = Arc<Mutex<VecDeque<Vec<u8>>>>;
 /// into the guest RX virtqueue with backpressure and IOAPIC IRQ signaling.
 pub struct VirtioNetRxDeliverer {
     rx_pending: RxPendingQueue,
-    transport: Arc<Mutex<VirtioMmioTransport>>,
+    transport: Arc<dyn VirtioRxSink>,
     stop: Arc<AtomicBool>,
 }
 
 impl VirtioNetRxDeliverer {
     pub fn new(
         rx_pending: RxPendingQueue,
-        transport: Arc<Mutex<VirtioMmioTransport>>,
+        transport: Arc<dyn VirtioRxSink>,
         stop: Arc<AtomicBool>,
     ) -> Self {
         Self {
@@ -71,7 +70,7 @@ impl VirtioNetRxDeliverer {
                 }
             }
             // Ask transport to drain any descriptors the guest may have posted.
-            self.transport.lock().unwrap().drain_rx_queue(QUEUE_RX);
+            self.transport.drain_rx_queue(QUEUE_RX);
             if self.stop.load(Ordering::Acquire) || attempts >= 50 {
                 // Bounded backpressure window elapsed without guest draining RX ring.
                 return;
@@ -80,7 +79,7 @@ impl VirtioNetRxDeliverer {
             std::thread::sleep(Duration::from_millis(1));
         }
 
-        self.transport.lock().unwrap().drain_rx_queue(QUEUE_RX);
+        self.transport.drain_rx_queue(QUEUE_RX);
     }
 }
 

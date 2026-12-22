@@ -30,7 +30,7 @@ use crate::devices::serial::{COM1_IRQ, Serial16550};
 use crate::devices::virtio::blk::{DiskSpec, VirtioBlk};
 use crate::devices::virtio::net::{VirtioNet, VirtioNetRxDeliverer};
 use crate::devices::virtio::rng::VirtioRng;
-use crate::devices::virtio::{VirtioDevice, VirtioSlotLayout};
+use crate::devices::virtio::{VirtioDevice, VirtioSlotLayout, VirtioTransportKind};
 use crate::devices::{DeviceBus, GuestAction};
 use crate::memory::{GuestMemory, GuestRam};
 use crate::net::{BoundPortForward, NetConfig, PreparedNetStack};
@@ -86,6 +86,7 @@ pub struct LinuxVmConfig {
     pub cloud_init_iso: Option<Vec<u8>>,
     pub net: Option<NetConfig>,
     pub enable_rng: bool,
+    pub virtio_transport: VirtioTransportKind,
     pub control: Option<ControlSpec>,
     pub serial_log: Option<PathBuf>,
     pub quiet_serial: bool,
@@ -1285,7 +1286,12 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         virtio_pending.push((slot, Box::new(VirtioRng::new())));
     }
 
-    let slot_layouts: Vec<VirtioSlotLayout> = virtio_pending.iter().map(|(s, _)| *s).collect();
+    let use_pci = config.virtio_transport == VirtioTransportKind::Pci;
+    let slot_layouts: Vec<VirtioSlotLayout> = if use_pci {
+        Vec::new()
+    } else {
+        virtio_pending.iter().map(|(s, _)| *s).collect()
+    };
 
     let mem_bytes = config
         .memory_mib
@@ -1299,6 +1305,7 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         &config.cmdline,
         config.vcpu_count,
         &slot_layouts,
+        use_pci,
     )?;
 
     if config.verbose {
@@ -1380,10 +1387,21 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         },
     ))));
 
-    let mut bus = DeviceBus::new(Arc::clone(&serial), Arc::clone(&ioapic));
+    let mut bus = DeviceBus::new_with_pci(Arc::clone(&serial), Arc::clone(&ioapic), use_pci);
     let mut net_transport = None;
     for (idx, (slot, dev)) in virtio_pending.into_iter().enumerate() {
-        let transport = bus.add_virtio_device(slot, dev, Arc::clone(&ram));
+        let transport = if use_pci {
+            let dev_id = dev.device_id();
+            let (pci_slot, gsi, bar0, sink) = bus.add_virtio_pci_device(dev, Arc::clone(&ram))?;
+            if config.verbose {
+                eprintln!(
+                    "[reims-vmm] virtio-pci[00:{pci_slot:02x}.0]: dev_id={dev_id} BAR0={bar0:#x} GSI={gsi}"
+                );
+            }
+            sink
+        } else {
+            bus.add_virtio_device(slot, dev, Arc::clone(&ram))
+        };
         if net_slot_index == Some(idx) {
             net_transport = Some(transport);
         }

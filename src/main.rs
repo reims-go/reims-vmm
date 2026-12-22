@@ -20,6 +20,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use control::ControlSpec;
+use devices::virtio::VirtioTransportKind;
 use devices::virtio::blk::DiskSpec;
 use net::{DEFAULT_GUEST_MAC, NetConfig, PortForwardSpec, parse_mac};
 
@@ -81,6 +82,7 @@ Options:
   --mac <xx:xx:xx:xx:xx:xx>          Guest MAC address (implies --net; default 52:54:00:12:34:56)
   --port-forward <[127.0.0.1:]h:g>   Forward TCP 127.0.0.1:h -> guest:g (repeatable, implies --net)
   --no-rng                           Disable default virtio-rng entropy device
+  --virtio-transport <mmio|pci>      VirtIO transport bus (default: mmio; pci enables PCIe ECAM)
   --control <spec>                   Control Plane RPC v1: 'stdio' or 'pipe:\\\\.\\pipe\\<name>'
   --serial-log <path>                Write/append guest COM1 TX output to file
   --quiet-serial                     Suppress printing COM1 TX output to host stdout
@@ -162,6 +164,7 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
     let mut guest_mac = DEFAULT_GUEST_MAC;
     let mut port_forwards: Vec<PortForwardSpec> = Vec::new();
     let mut enable_rng = true;
+    let mut virtio_transport = VirtioTransportKind::Mmio;
     let mut control: Option<ControlSpec> = None;
     let mut serial_log: Option<PathBuf> = None;
     let mut quiet_serial = false;
@@ -270,6 +273,21 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
                 enable_net = true;
             }
             "--no-rng" => enable_rng = false,
+            "--virtio-transport" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    AppError::Cli("--virtio-transport requires 'mmio' or 'pci'".to_owned())
+                })?;
+                virtio_transport = match raw.as_str() {
+                    "mmio" => VirtioTransportKind::Mmio,
+                    "pci" => VirtioTransportKind::Pci,
+                    other => {
+                        return Err(AppError::Cli(format!(
+                            "invalid --virtio-transport {other:?} (expected 'mmio' or 'pci')"
+                        )));
+                    }
+                };
+            }
             "--control" => {
                 i += 1;
                 let raw = args.get(i).ok_or_else(|| {
@@ -459,6 +477,7 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
         cloud_init_iso,
         net: net_cfg,
         enable_rng,
+        virtio_transport,
         control,
         serial_log,
         quiet_serial,

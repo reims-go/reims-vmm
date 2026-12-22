@@ -1,6 +1,9 @@
 //! Minimal ACPI 2.0/3.0 tables for direct-boot x86_64 Linux guests:
 //! RSDP -> XSDT -> { FADT (+ minimal DSDT with \_S5_), MADT }.
 
+use crate::devices::pci::{
+    PCI_ECAM_BASE, PCI_ECAM_SIZE, PCI_MMIO_BASE, PCI_MMIO_SIZE, PCI_SLOT_GSIS,
+};
 use crate::devices::virtio::VirtioSlotLayout;
 use crate::memory::GuestMemory;
 
@@ -163,9 +166,177 @@ fn build_virtio_mmio_aml_device(index: usize, slot: &VirtioSlotLayout) -> Vec<u8
     dev
 }
 
-/// Builds a minimal DSDT containing `Name (\_S5, Package (4) { 5, 5, 0, 0 })`
-/// and optional `Scope (\_SB)` VirtIO-MMIO (`LNRO0005`) device descriptors.
-fn build_dsdt(virtio_slots: &[VirtioSlotLayout]) -> Vec<u8> {
+/// Encodes an ACPI `Name (_CRS, Buffer () { ... })` from raw resource template bytes.
+fn wrap_crs_buffer(crs: &[u8]) -> Vec<u8> {
+    let mut buf_inner = Vec::with_capacity(2 + crs.len());
+    push_aml_int(&mut buf_inner, crs.len() as u32);
+    buf_inner.extend_from_slice(crs);
+
+    let mut out = Vec::with_capacity(8 + buf_inner.len());
+    out.push(0x08); // NameOp
+    out.extend_from_slice(b"_CRS");
+    out.push(0x11); // BufferOp
+    out.extend_from_slice(&encode_pkg_length(buf_inner.len()));
+    out.extend_from_slice(&buf_inner);
+    out
+}
+
+/// Builds ACPI DSDT `Device (PCI0)` (`PNP0A08` / `PNP0A03`) with Bus 0 / I/O / 32-bit MMIO `_CRS`
+/// and `_PRT` routing PCI device slots `1..=9` INTA# to `PCI_SLOT_GSIS`, plus `Device (RES0)`
+/// (`PNP0C02`) reserving the PCIe ECAM window so Linux accepts `MCFG`.
+fn build_pci0_and_ecam_aml() -> Vec<u8> {
+    let mut out = Vec::with_capacity(512);
+
+    // --- Device (PCI0) ---
+    let mut body = Vec::with_capacity(384);
+    body.extend_from_slice(b"PCI0");
+
+    // Name (_HID, EISAID("PNP0A08")) = 0x080AD041
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    push_aml_int(&mut body, 0x080A_D041);
+
+    // Name (_CID, EISAID("PNP0A03")) = 0x030AD041
+    body.push(0x08);
+    body.extend_from_slice(b"_CID");
+    push_aml_int(&mut body, 0x030A_D041);
+
+    // Name (_UID, 0), Name (_SEG, 0), Name (_BBN, 0)
+    for name in [b"_UID", b"_SEG", b"_BBN"] {
+        body.push(0x08);
+        body.extend_from_slice(name);
+        body.push(0x00);
+    }
+
+    // _CRS: WordBusNumber(0..0) + WordIO(0..0xCF7) + WordIO(0xD00..0xFFFF) + DWordMemory(PCI_MMIO)
+    let mut crs = Vec::with_capacity(80);
+    // WordBusNumber: Bus 0..=0 (len=1)
+    crs.push(0x88);
+    crs.extend_from_slice(&13u16.to_le_bytes());
+    crs.push(0x02); // ResourceType = Bus Number Range
+    crs.push(0x0C); // MinFixed | MaxFixed
+    crs.push(0x00); // Type-specific flags
+    crs.extend_from_slice(&0u16.to_le_bytes()); // Granularity
+    crs.extend_from_slice(&0u16.to_le_bytes()); // Min
+    crs.extend_from_slice(&0u16.to_le_bytes()); // Max
+    crs.extend_from_slice(&0u16.to_le_bytes()); // Translation
+    crs.extend_from_slice(&1u16.to_le_bytes()); // Length
+
+    // WordIO: 0x0000..=0x0CF7 (len=0x0CF8)
+    crs.push(0x88);
+    crs.extend_from_slice(&13u16.to_le_bytes());
+    crs.push(0x01); // ResourceType = I/O Range
+    crs.push(0x0C);
+    crs.push(0x03); // EntireRange
+    crs.extend_from_slice(&0u16.to_le_bytes());
+    crs.extend_from_slice(&0x0000u16.to_le_bytes());
+    crs.extend_from_slice(&0x0CF7u16.to_le_bytes());
+    crs.extend_from_slice(&0u16.to_le_bytes());
+    crs.extend_from_slice(&0x0CF8u16.to_le_bytes());
+
+    // WordIO: 0x0D00..=0xFFFF (len=0xF300)
+    crs.push(0x88);
+    crs.extend_from_slice(&13u16.to_le_bytes());
+    crs.push(0x01);
+    crs.push(0x0C);
+    crs.push(0x03);
+    crs.extend_from_slice(&0u16.to_le_bytes());
+    crs.extend_from_slice(&0x0D00u16.to_le_bytes());
+    crs.extend_from_slice(&0xFFFFu16.to_le_bytes());
+    crs.extend_from_slice(&0u16.to_le_bytes());
+    crs.extend_from_slice(&0xF300u16.to_le_bytes());
+
+    // DWordMemory: PCI 32-bit MMIO window [PCI_MMIO_BASE .. PCI_MMIO_BASE + PCI_MMIO_SIZE - 1]
+    let mmio_min = PCI_MMIO_BASE as u32;
+    let mmio_len = PCI_MMIO_SIZE as u32;
+    let mmio_max = mmio_min + mmio_len - 1;
+    crs.push(0x87);
+    crs.extend_from_slice(&23u16.to_le_bytes());
+    crs.push(0x00); // ResourceType = Memory Range
+    crs.push(0x0C); // MinFixed | MaxFixed
+    crs.push(0x01); // ReadWrite, non-cacheable
+    crs.extend_from_slice(&0u32.to_le_bytes()); // Granularity
+    crs.extend_from_slice(&mmio_min.to_le_bytes());
+    crs.extend_from_slice(&mmio_max.to_le_bytes());
+    crs.extend_from_slice(&0u32.to_le_bytes()); // Translation
+    crs.extend_from_slice(&mmio_len.to_le_bytes());
+
+    // EndTag
+    crs.push(0x79);
+    crs.push(0x00);
+    body.extend_from_slice(&wrap_crs_buffer(&crs));
+
+    // Name (_PRT, Package (N) { Package (4) { (dev<<16)|0xFFFF, 0, 0, gsi }, ... })
+    let mut prt_elems = Vec::new();
+    prt_elems.push(PCI_SLOT_GSIS.len() as u8);
+    for (idx, &gsi) in PCI_SLOT_GSIS.iter().enumerate() {
+        let dev = (idx + 1) as u32;
+        let addr = (dev << 16) | 0xFFFF;
+        let mut entry = Vec::with_capacity(16);
+        entry.push(4); // NumElements = 4
+        push_aml_int(&mut entry, addr);
+        push_aml_int(&mut entry, 0); // INTA#
+        push_aml_int(&mut entry, 0); // hardwired GSI
+        push_aml_int(&mut entry, u32::from(gsi));
+        prt_elems.push(0x12); // PackageOp
+        prt_elems.extend_from_slice(&encode_pkg_length(entry.len()));
+        prt_elems.extend_from_slice(&entry);
+    }
+    body.push(0x08); // NameOp
+    body.extend_from_slice(b"_PRT");
+    body.push(0x12); // PackageOp
+    body.extend_from_slice(&encode_pkg_length(prt_elems.len()));
+    body.extend_from_slice(&prt_elems);
+
+    out.extend_from_slice(&[0x5B, 0x82]); // DeviceOp
+    out.extend_from_slice(&encode_pkg_length(body.len()));
+    out.extend_from_slice(&body);
+
+    // --- Device (RES0): Motherboard resource reserving ECAM [0xE000_0000 .. 0xEFFF_FFFF] ---
+    let mut res_body = Vec::with_capacity(64);
+    res_body.extend_from_slice(b"RES0");
+    res_body.push(0x08);
+    res_body.extend_from_slice(b"_HID");
+    push_aml_int(&mut res_body, 0x020C_D041); // EISAID("PNP0C02")
+    res_body.push(0x08);
+    res_body.extend_from_slice(b"_UID");
+    res_body.push(0x00);
+
+    let mut res_crs = Vec::with_capacity(16);
+    res_crs.push(0x86); // Memory32Fixed
+    res_crs.extend_from_slice(&9u16.to_le_bytes());
+    res_crs.push(0x01); // ReadWrite
+    res_crs.extend_from_slice(&(PCI_ECAM_BASE as u32).to_le_bytes());
+    res_crs.extend_from_slice(&(PCI_ECAM_SIZE as u32).to_le_bytes());
+    res_crs.push(0x79);
+    res_crs.push(0x00);
+    res_body.extend_from_slice(&wrap_crs_buffer(&res_crs));
+
+    out.extend_from_slice(&[0x5B, 0x82]);
+    out.extend_from_slice(&encode_pkg_length(res_body.len()));
+    out.extend_from_slice(&res_body);
+
+    out
+}
+
+/// Builds ACPI `MCFG` table advertising the PCIe ECAM region at `PCI_ECAM_BASE` (Bus 0).
+fn build_mcfg() -> Vec<u8> {
+    let mut mcfg = vec![0u8; 60];
+    fill_sdt_header(&mut mcfg, b"MCFG", 1);
+    // Offset 36..44: Reserved (0)
+    // Offset 44..60: PCIe Configuration Space Base Address Allocation Structure
+    mcfg[44..52].copy_from_slice(&PCI_ECAM_BASE.to_le_bytes());
+    mcfg[52..54].copy_from_slice(&0u16.to_le_bytes()); // PCI Segment Group 0
+    mcfg[54] = 0; // Start PCI Bus Number
+    mcfg[55] = 0; // End PCI Bus Number
+    finalize_sdt(&mut mcfg);
+    mcfg
+}
+
+/// Builds a minimal DSDT containing `Name (\_S5, Package (4) { 5, 5, 0, 0 })`,
+/// optional `Scope (\_SB)` VirtIO-MMIO (`LNRO0005`) device descriptors, and optional
+/// `Device (PCI0)` + `Device (RES0)` for PCIe ECAM.
+fn build_dsdt(virtio_slots: &[VirtioSlotLayout], enable_pci: bool) -> Vec<u8> {
     // AML: NameOp(0x08) "_S5_" PackageOp(0x12) PkgLen(0x08) NumElems(0x04)
     //      BytePrefix(0x0A) 0x05, BytePrefix(0x0A) 0x05, ZeroOp(0x00), ZeroOp(0x00)
     const S5_AML: &[u8] = &[
@@ -173,10 +344,13 @@ fn build_dsdt(virtio_slots: &[VirtioSlotLayout]) -> Vec<u8> {
     ];
     let mut aml = Vec::from(S5_AML);
 
-    if !virtio_slots.is_empty() {
-        // Scope (\_SB) { Device (VRT0) { ... } ... }
+    if !virtio_slots.is_empty() || enable_pci {
+        // Scope (\_SB) { Device (PCI0) ... Device (VRT0) ... }
         let mut sb_body = Vec::new();
         sb_body.extend_from_slice(&[0x5C, b'_', b'S', b'B', b'_']); // \_SB_
+        if enable_pci {
+            sb_body.extend_from_slice(&build_pci0_and_ecam_aml());
+        }
         for (idx, slot) in virtio_slots.iter().enumerate() {
             sb_body.extend_from_slice(&build_virtio_mmio_aml_device(idx, slot));
         }
@@ -328,16 +502,17 @@ fn align_up(v: u64, align: u64) -> u64 {
     (v + align - 1) & !(align - 1)
 }
 
-/// Writes RSDP, XSDT, FADT, DSDT, and MADT into guest memory starting at `RSDP_GPA`.
+/// Writes RSDP, XSDT, FADT, DSDT, MADT, and optional MCFG into guest memory starting at `RSDP_GPA`.
 /// Returns `RSDP_GPA`.
 pub fn write_acpi_tables(
     mem: &mut GuestMemory,
     vcpu_count: u8,
     virtio_slots: &[VirtioSlotLayout],
+    enable_pci: bool,
 ) -> Result<u64, String> {
     let rsdp_gpa = RSDP_GPA;
     let dsdt_gpa = align_up(rsdp_gpa + 64, 16);
-    let dsdt = build_dsdt(virtio_slots);
+    let dsdt = build_dsdt(virtio_slots, enable_pci);
 
     let fadt_gpa = align_up(dsdt_gpa + dsdt.len() as u64, 16);
     let fadt = build_fadt(dsdt_gpa);
@@ -345,8 +520,20 @@ pub fn write_acpi_tables(
     let madt_gpa = align_up(fadt_gpa + fadt.len() as u64, 16);
     let madt = build_madt(vcpu_count);
 
-    let xsdt_gpa = align_up(madt_gpa + madt.len() as u64, 16);
-    let xsdt = build_xsdt(&[fadt_gpa, madt_gpa]);
+    let mut cursor = align_up(madt_gpa + madt.len() as u64, 16);
+    let mut xsdt_entries = vec![fadt_gpa, madt_gpa];
+    let mcfg_data = if enable_pci {
+        let mcfg = build_mcfg();
+        let mcfg_gpa = cursor;
+        cursor = align_up(mcfg_gpa + mcfg.len() as u64, 16);
+        xsdt_entries.push(mcfg_gpa);
+        Some((mcfg_gpa, mcfg))
+    } else {
+        None
+    };
+
+    let xsdt_gpa = cursor;
+    let xsdt = build_xsdt(&xsdt_entries);
 
     let rsdp = build_rsdp(xsdt_gpa);
 
@@ -354,6 +541,9 @@ pub fn write_acpi_tables(
     mem.write_bytes(dsdt_gpa, &dsdt)?;
     mem.write_bytes(fadt_gpa, &fadt)?;
     mem.write_bytes(madt_gpa, &madt)?;
+    if let Some((mcfg_gpa, mcfg)) = mcfg_data {
+        mem.write_bytes(mcfg_gpa, &mcfg)?;
+    }
     mem.write_bytes(xsdt_gpa, &xsdt)?;
 
     Ok(rsdp_gpa)
@@ -370,7 +560,7 @@ mod tests {
             VirtioSlotLayout::for_slot(0).unwrap(),
             VirtioSlotLayout::for_slot(1).unwrap(),
         ];
-        let rsdp_gpa = write_acpi_tables(&mut mem, 1, &slots).unwrap();
+        let rsdp_gpa = write_acpi_tables(&mut mem, 1, &slots, true).unwrap();
         assert_eq!(rsdp_gpa, RSDP_GPA);
 
         let rsdp = mem.read_bytes(rsdp_gpa, 36).unwrap();
@@ -384,11 +574,16 @@ mod tests {
         let xsdt_len = u32::from_le_bytes(xsdt_hdr[4..8].try_into().unwrap()) as usize;
         let xsdt = mem.read_bytes(xsdt_gpa, xsdt_len).unwrap();
         assert_eq!(xsdt.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0);
-        assert_eq!(xsdt_len, 36 + 16);
+        assert_eq!(xsdt_len, 36 + 24);
 
         let fadt_gpa = u64::from_le_bytes(xsdt[36..44].try_into().unwrap());
         let madt_gpa = u64::from_le_bytes(xsdt[44..52].try_into().unwrap());
-        for (gpa, sig) in [(fadt_gpa, b"FACP"), (madt_gpa, b"APIC")] {
+        let mcfg_gpa = u64::from_le_bytes(xsdt[52..60].try_into().unwrap());
+        for (gpa, sig) in [
+            (fadt_gpa, b"FACP"),
+            (madt_gpa, b"APIC"),
+            (mcfg_gpa, b"MCFG"),
+        ] {
             let hdr = mem.read_bytes(gpa, 36).unwrap();
             assert_eq!(&hdr[0..4], sig);
             let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;

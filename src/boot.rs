@@ -1,6 +1,7 @@
 //! x86_64 Linux bzImage direct-boot loader (Linux x86 Boot Protocol 2.06+ / 64-bit entry).
 
 use crate::acpi::write_acpi_tables;
+use crate::devices::pci::{PCI_ECAM_BASE, PCI_ECAM_SIZE};
 use crate::devices::virtio::VirtioSlotLayout;
 pub use crate::memory::{GuestMemory, HIGH_RAM_START, MMIO_HOLE_START};
 
@@ -240,6 +241,7 @@ pub fn load_linux(
     cmdline: &str,
     vcpu_count: u8,
     virtio_slots: &[VirtioSlotLayout],
+    enable_pci: bool,
 ) -> Result<BootLayout, String> {
     let info = parse_bzimage(bzimage)?;
     if info.xloadflags & XLF_KERNEL_64 == 0 {
@@ -255,7 +257,7 @@ pub fn load_linux(
     // 1. GDT + 4-level identity page tables + ACPI tables
     let gdt_limit = write_gdt(mem)?;
     write_identity_page_tables(mem)?;
-    let rsdp_gpa = write_acpi_tables(mem, vcpu_count, virtio_slots)?;
+    let rsdp_gpa = write_acpi_tables(mem, vcpu_count, virtio_slots, enable_pci)?;
 
     // 2. Command line (null-terminated)
     let cmdline_bytes = cmdline.as_bytes();
@@ -363,6 +365,11 @@ pub fn load_linux(
         E820_RAM,
     )?;
     e820_count += 1;
+    // PCIe ECAM window (required RESERVED in E820 so Linux accepts ACPI MCFG)
+    if enable_pci {
+        write_e820_entry(mem, e820_count, PCI_ECAM_BASE, PCI_ECAM_SIZE, E820_RESERVED)?;
+        e820_count += 1;
+    }
     // High RAM above 4 GiB if guest RAM > 3 GiB
     if ram_size > MMIO_HOLE_START {
         write_e820_entry(
@@ -423,7 +430,16 @@ mod tests {
         let mut mem = GuestMemory::new(128 * 1024 * 1024).unwrap();
         let img = synthetic_bzimage();
         let initrd = vec![0xABu8; 8192];
-        let layout = load_linux(&mut mem, &img, Some(&initrd), "console=ttyS0", 1, &[]).unwrap();
+        let layout = load_linux(
+            &mut mem,
+            &img,
+            Some(&initrd),
+            "console=ttyS0",
+            1,
+            &[],
+            false,
+        )
+        .unwrap();
 
         assert_eq!(layout.entry_rip, KERNEL_LOAD_GPA + 0x200);
         assert_eq!(layout.boot_params_gpa, BOOT_PARAMS_GPA);

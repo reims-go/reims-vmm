@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::devices::ioapic::IoApic;
 use crate::devices::virtio::queue::VirtQueue;
-use crate::devices::virtio::{VIRTIO_F_VERSION_1, VirtioDevice};
+use crate::devices::virtio::{VIRTIO_F_VERSION_1, VirtioDevice, VirtioRxSink};
 use crate::memory::GuestRam;
 
 const VIRTIO_MMIO_MAGIC: u32 = 0x7472_6976; // "virt" little-endian
@@ -317,6 +317,12 @@ impl VirtioMmioTransport {
                 self.ioapic.lock().unwrap().assert_irq(self.gsi);
             }
         }
+    }
+}
+
+impl VirtioRxSink for Mutex<VirtioMmioTransport> {
+    fn drain_rx_queue(&self, queue_idx: usize) {
+        self.lock().unwrap().drain_rx_queue(queue_idx);
     }
 }
 
