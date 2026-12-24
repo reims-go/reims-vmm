@@ -13,6 +13,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -22,12 +23,13 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
-    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetTimer, SetWindowLongPtrW, ShowWindow,
+    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::devices::virtio::gpu::DisplayState;
@@ -35,6 +37,118 @@ use crate::devices::virtio::input::{TABLET_ABS_MAX, VirtioInputInjector};
 
 const REFRESH_TIMER_ID: usize = 1;
 const REFRESH_INTERVAL_MS: u32 = 16;
+const AGENT_HOVER_GUARD_MS: u64 = 600;
+const AGENT_CURSOR_TTL_MS: u64 = 2500;
+const AGENT_RIPPLE_MS: u64 = 380;
+const USER_OVERRIDE_MS: u64 = 3000;
+
+/// Visual snapshot of the AI agent's virtual pointer for rendering inside the Win32 display window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AgentCursorOverlay {
+    pub x: u32,
+    pub y: u32,
+    pub pressed: bool,
+    /// `0.0..=1.0` fade opacity for the virtual cursor.
+    pub alpha: f32,
+    /// Optional `0.0..=1.0` progress of an expanding click ripple animation.
+    pub ripple: Option<f32>,
+}
+
+/// Shared state coordinating virtual AI pointer actions (from the control plane) with
+/// physical human mouse/keyboard events on the interactive Win32 display window.
+#[derive(Debug, Default)]
+pub struct AgentCursorState {
+    pub x: u32,
+    pub y: u32,
+    pub buttons: u8,
+    pub last_event_at: Option<Instant>,
+    pub last_click_at: Option<Instant>,
+    pub user_override_until: Option<Instant>,
+}
+
+impl AgentCursorState {
+    pub fn record_agent_pointer(&mut self, x: u32, y: u32, buttons: u8, now: Instant) {
+        let clicked = buttons != 0 && self.buttons == 0;
+        self.x = x.min(TABLET_ABS_MAX);
+        self.y = y.min(TABLET_ABS_MAX);
+        self.buttons = buttons;
+        self.last_event_at = Some(now);
+        if clicked {
+            self.last_click_at = Some(now);
+        }
+        self.user_override_until = None;
+    }
+
+    pub fn record_user_action(&mut self, now: Instant) {
+        self.buttons = 0;
+        self.user_override_until = Some(now + Duration::from_millis(USER_OVERRIDE_MS));
+    }
+
+    /// Returns `true` when bare `WM_MOUSEMOVE` events from the Win32 window should be
+    /// suppressed so hovering over the VM window never fights the AI agent's virtual pointer.
+    pub fn should_suppress_window_hover(
+        &self,
+        window_focused: bool,
+        user_buttons: u8,
+        now: Instant,
+    ) -> bool {
+        // Active user drag always takes priority.
+        if user_buttons != 0 {
+            return false;
+        }
+        // Hovering over an unfocused window must never steal the guest cursor.
+        if !window_focused {
+            return true;
+        }
+        // Explicit human click/key override wins until its cooldown expires.
+        if let Some(until) = self.user_override_until
+            && now < until
+        {
+            return false;
+        }
+        // While the agent is mid-gesture (holding a button) or within its brief
+        // post-action guard window, suppress bare hover moves.
+        if self.buttons != 0 {
+            return true;
+        }
+        if let Some(at) = self.last_event_at
+            && now.saturating_duration_since(at) < Duration::from_millis(AGENT_HOVER_GUARD_MS)
+        {
+            return true;
+        }
+        false
+    }
+
+    pub fn visible_overlay(&self, now: Instant) -> Option<AgentCursorOverlay> {
+        if let Some(until) = self.user_override_until
+            && now < until
+        {
+            return None;
+        }
+        let last = self.last_event_at?;
+        let elapsed_ms = now.saturating_duration_since(last).as_millis() as u64;
+        if self.buttons == 0 && elapsed_ms >= AGENT_CURSOR_TTL_MS {
+            return None;
+        }
+        let alpha = if self.buttons != 0 || elapsed_ms < AGENT_CURSOR_TTL_MS.saturating_sub(500) {
+            1.0
+        } else {
+            let fade_ms = elapsed_ms - (AGENT_CURSOR_TTL_MS - 500);
+            (1.0 - (fade_ms as f32 / 500.0)).clamp(0.0, 1.0)
+        };
+        let ripple = self.last_click_at.and_then(|ct| {
+            let r_ms = now.saturating_duration_since(ct).as_millis() as u64;
+            (r_ms < AGENT_RIPPLE_MS).then_some(r_ms as f32 / AGENT_RIPPLE_MS as f32)
+        });
+        Some(AgentCursorOverlay {
+            x: self.x,
+            y: self.y,
+            pressed: self.buttons != 0,
+            alpha,
+            ripple,
+        })
+    }
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -175,20 +289,24 @@ impl AsyncInputQueue {
 
 struct WindowState {
     display: Arc<Mutex<DisplayState>>,
+    agent_cursor: Arc<Mutex<AgentCursorState>>,
     input: Arc<AsyncInputQueue>,
     stop: Arc<AtomicBool>,
     on_close: Box<dyn FnMut() + Send>,
     bgra: Vec<u8>,
+    present_bgra: Vec<u8>,
     bgra_w: u32,
     bgra_h: u32,
     last_frame: u64,
+    last_overlay_visible: bool,
     buttons: u8,
     closed: bool,
 }
 
 impl WindowState {
     fn sync_frame(&mut self) -> bool {
-        let frame = {
+        let mut dirty = false;
+        let frame_opt = {
             let Ok(st) = self.display.try_lock() else {
                 return false;
             };
@@ -196,32 +314,53 @@ impl WindowState {
                 && self.bgra_w == st.width
                 && self.bgra_h == st.height
             {
-                return false;
+                None
+            } else {
+                Some(st.clone())
             }
-            st.clone()
         };
 
-        let (w, h) = (frame.width, frame.height);
-        let expected = (w as usize) * (h as usize) * 4;
-        if frame.rgba.len() < expected {
-            return false;
+        if let Some(frame) = frame_opt {
+            let (w, h) = (frame.width, frame.height);
+            let expected = (w as usize) * (h as usize) * 4;
+            if frame.rgba.len() >= expected {
+                self.bgra.resize(expected, 0);
+                for (src, dst) in frame.rgba[..expected]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(self.bgra.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    dst[0] = src[2]; // B
+                    dst[1] = src[1]; // G
+                    dst[2] = src[0]; // R
+                    dst[3] = 0xFF;
+                }
+                self.bgra_w = w;
+                self.bgra_h = h;
+                self.last_frame = frame.frame_count;
+                dirty = true;
+            }
         }
-        self.bgra.resize(expected, 0);
-        for (src, dst) in frame.rgba[..expected]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(self.bgra.as_chunks_mut::<4>().0.iter_mut())
-        {
-            dst[0] = src[2]; // B
-            dst[1] = src[1]; // G
-            dst[2] = src[0]; // R
-            dst[3] = 0xFF;
+
+        let overlay = self
+            .agent_cursor
+            .try_lock()
+            .ok()
+            .and_then(|st| st.visible_overlay(Instant::now()));
+        let overlay_visible = overlay.is_some();
+        if overlay_visible || self.last_overlay_visible {
+            dirty = true;
         }
-        self.bgra_w = w;
-        self.bgra_h = h;
-        self.last_frame = frame.frame_count;
-        true
+        self.last_overlay_visible = overlay_visible;
+        if dirty && !self.bgra.is_empty() {
+            self.present_bgra.clear();
+            self.present_bgra.extend_from_slice(&self.bgra);
+            if let Some(ov) = overlay {
+                draw_agent_cursor_bgra(&mut self.present_bgra, self.bgra_w, self.bgra_h, ov);
+            }
+        }
+        dirty
     }
 
     fn send_mouse(&self, hwnd: HWND, lparam: LPARAM) {
@@ -243,6 +382,109 @@ impl WindowState {
             y: ty,
             buttons: self.buttons,
         });
+    }
+
+    fn notify_user_action(&self) {
+        if let Ok(mut ac) = self.agent_cursor.lock() {
+            ac.record_user_action(Instant::now());
+        }
+    }
+}
+
+fn blend_pixel_bgra(buf: &mut [u8], w: u32, h: u32, x: i32, y: i32, bgr: [u8; 3], a: f32) {
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 || a <= 0.0 {
+        return;
+    }
+    let idx = ((y as usize) * (w as usize) + (x as usize)) * 4;
+    if idx + 3 >= buf.len() {
+        return;
+    }
+    let inv = 1.0 - a;
+    buf[idx] = (f32::from(bgr[0]) * a + f32::from(buf[idx]) * inv).round() as u8;
+    buf[idx + 1] = (f32::from(bgr[1]) * a + f32::from(buf[idx + 1]) * inv).round() as u8;
+    buf[idx + 2] = (f32::from(bgr[2]) * a + f32::from(buf[idx + 2]) * inv).round() as u8;
+    buf[idx + 3] = 0xFF;
+}
+
+/// Renders a crisp, semi-transparent AI virtual pointer + optional click ripple onto
+/// the Win32 presentation BGRA buffer without modifying the guest framebuffer.
+fn draw_agent_cursor_bgra(buf: &mut [u8], w: u32, h: u32, ov: AgentCursorOverlay) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let cx = ((u64::from(ov.x) * u64::from(w)) / u64::from(TABLET_ABS_MAX.max(1)))
+        .min(u64::from(w - 1)) as i32;
+    let cy = ((u64::from(ov.y) * u64::from(h)) / u64::from(TABLET_ABS_MAX.max(1)))
+        .min(u64::from(h - 1)) as i32;
+
+    // 1. Expanding click ripple ring (cyan-violet glow).
+    if let Some(p) = ov.ripple {
+        let radius = 6.0 + p * 22.0;
+        let ring_alpha = (1.0 - p) * 0.75 * ov.alpha;
+        let r_bound = radius.ceil() as i32 + 2;
+        for dy in -r_bound..=r_bound {
+            for dx in -r_bound..=r_bound {
+                let dist = ((dx * dx + dy * dy) as f32).sqrt();
+                let delta = (dist - radius).abs();
+                if delta <= 1.8 {
+                    let edge = (1.0 - delta / 1.8) * ring_alpha;
+                    blend_pixel_bgra(buf, w, h, cx + dx, cy + dy, [255, 180, 56], edge);
+                }
+            }
+        }
+    }
+
+    // 2. Virtual AI pointer arrow (16x18 crisp bitmap: 1 = white outline, 2 = cyan/violet fill).
+    #[rustfmt::skip]
+    const ARROW: [&[u8]; 18] = [
+        b"1               ",
+        b"11              ",
+        b"121             ",
+        b"1221            ",
+        b"12221           ",
+        b"122221          ",
+        b"1222221         ",
+        b"12222221        ",
+        b"122222221       ",
+        b"1222222221      ",
+        b"12222222221     ",
+        b"122222111111    ",
+        b"1221221         ",
+        b"121 1221        ",
+        b"11  1221        ",
+        b"     1221       ",
+        b"     1221       ",
+        b"      11        ",
+    ];
+    let fill_bgr = if ov.pressed {
+        [235u8, 92u8, 168u8] // vibrant magenta-violet while clicking/dragging
+    } else {
+        [248u8, 189u8, 56u8] // bright sky-cyan while moving
+    };
+    for (row_idx, row) in ARROW.iter().enumerate() {
+        for (col_idx, &cell) in row.iter().enumerate() {
+            match cell {
+                b'1' => blend_pixel_bgra(
+                    buf,
+                    w,
+                    h,
+                    cx + col_idx as i32,
+                    cy + row_idx as i32,
+                    [255, 255, 255],
+                    0.95 * ov.alpha,
+                ),
+                b'2' => blend_pixel_bgra(
+                    buf,
+                    w,
+                    h,
+                    cx + col_idx as i32,
+                    cy + row_idx as i32,
+                    fill_bgr,
+                    0.92 * ov.alpha,
+                ),
+                _ => {}
+            }
+        }
     }
 }
 
@@ -287,7 +529,12 @@ unsafe extern "system" fn wnd_proc(
             unsafe {
                 let _ = GetClientRect(hwnd, &mut rect);
             }
-            if state.bgra_w > 0 && state.bgra_h > 0 && !state.bgra.is_empty() {
+            let frame_buf = if !state.present_bgra.is_empty() {
+                &state.present_bgra
+            } else {
+                &state.bgra
+            };
+            if state.bgra_w > 0 && state.bgra_h > 0 && !frame_buf.is_empty() {
                 let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
                 bmi.bmiHeader = BITMAPINFOHEADER {
                     biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -315,7 +562,7 @@ unsafe extern "system" fn wnd_proc(
                         0,
                         state.bgra_w as i32,
                         state.bgra_h as i32,
-                        state.bgra.as_ptr().cast(),
+                        frame_buf.as_ptr().cast(),
                         &bmi,
                         DIB_RGB_COLORS,
                         SRCCOPY,
@@ -328,11 +575,21 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_MOUSEMOVE => {
-            // Only forward move events when dragging or hovering inside client area.
-            state.send_mouse(hwnd, lparam);
+            // Hover isolation: never hijack guest cursor when unfocused or during an active
+            // AI virtual-pointer gesture.
+            let focused = unsafe { GetForegroundWindow() == hwnd };
+            let suppress = state
+                .agent_cursor
+                .try_lock()
+                .map(|ac| ac.should_suppress_window_hover(focused, state.buttons, Instant::now()))
+                .unwrap_or(false);
+            if !suppress {
+                state.send_mouse(hwnd, lparam);
+            }
             0
         }
         WM_LBUTTONDOWN => {
+            state.notify_user_action();
             state.buttons |= 1;
             state.send_mouse(hwnd, lparam);
             0
@@ -343,6 +600,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_RBUTTONDOWN => {
+            state.notify_user_action();
             state.buttons |= 2;
             state.send_mouse(hwnd, lparam);
             0
@@ -353,6 +611,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_MBUTTONDOWN => {
+            state.notify_user_action();
             state.buttons |= 4;
             state.send_mouse(hwnd, lparam);
             0
@@ -363,6 +622,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_MOUSEWHEEL => {
+            state.notify_user_action();
             let wheel_delta = ((wparam >> 16) & 0xFFFF) as i16;
             let steps = i32::from(wheel_delta) / 120;
             if steps != 0 {
@@ -371,6 +631,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
+            state.notify_user_action();
             if let Some(code) = win32_lparam_to_evdev(lparam) {
                 state.input.push(UiInputEvent::Key {
                     code,
@@ -410,6 +671,7 @@ pub struct DisplayWindowConfig {
     pub initial_w: u32,
     pub initial_h: u32,
     pub display: Arc<Mutex<DisplayState>>,
+    pub agent_cursor: Arc<Mutex<AgentCursorState>>,
     pub keyboard: Arc<VirtioInputInjector>,
     pub tablet: Arc<VirtioInputInjector>,
     pub stop: Arc<AtomicBool>,
@@ -506,13 +768,16 @@ pub fn run_display_window(cfg: DisplayWindowConfig) {
 
     let mut state = Box::new(WindowState {
         display: cfg.display,
+        agent_cursor: cfg.agent_cursor,
         input: Arc::clone(&input_queue),
         stop: Arc::clone(&cfg.stop),
         on_close: cfg.on_close,
         bgra: Vec::new(),
+        present_bgra: Vec::new(),
         bgra_w: 0,
         bgra_h: 0,
         last_frame: u64::MAX,
+        last_overlay_visible: false,
         buttons: 0,
         closed: false,
     });
@@ -561,5 +826,75 @@ mod tests {
         let (x, y) = scale_client_to_tablet(1279, 719, 1280, 720);
         assert!(x <= TABLET_ABS_MAX && x > 32700);
         assert!(y <= TABLET_ABS_MAX && y > 32700);
+    }
+
+    #[test]
+    fn agent_virtual_cursor_hover_isolation_and_user_override() {
+        let mut st = AgentCursorState::default();
+        let t0 = Instant::now();
+
+        // Unfocused window always suppresses bare hover.
+        assert!(st.should_suppress_window_hover(false, 0, t0));
+        // Focused window with no agent activity allows hover.
+        assert!(!st.should_suppress_window_hover(true, 0, t0));
+
+        // Agent clicks at center -> virtual cursor visible and hover suppressed during guard window.
+        st.record_agent_pointer(16384, 16384, 1, t0);
+        assert!(st.should_suppress_window_hover(true, 0, t0));
+        assert!(st.visible_overlay(t0).is_some());
+        assert!(st.visible_overlay(t0).unwrap().ripple.is_some());
+
+        // Agent releases button -> hover stays guarded briefly, then yields after guard window.
+        let t1 = t0 + Duration::from_millis(50);
+        st.record_agent_pointer(16384, 16384, 0, t1);
+        assert!(st.should_suppress_window_hover(true, 0, t1 + Duration::from_millis(200)));
+        assert!(!st.should_suppress_window_hover(true, 0, t1 + Duration::from_millis(700)));
+
+        // Explicit user click immediately overrides agent guard and hides virtual cursor.
+        st.record_agent_pointer(20000, 20000, 1, t1);
+        st.record_user_action(t1 + Duration::from_millis(10));
+        assert!(!st.should_suppress_window_hover(true, 0, t1 + Duration::from_millis(20)));
+        assert!(st.visible_overlay(t1 + Duration::from_millis(20)).is_none());
+
+        // Active user drag is never suppressed even while unfocused.
+        assert!(!st.should_suppress_window_hover(false, 1, t1 + Duration::from_millis(20)));
+
+        // Virtual cursor auto-fades after TTL.
+        st.record_agent_pointer(8000, 8000, 0, t1);
+        assert!(
+            st.visible_overlay(t1 + Duration::from_millis(AGENT_CURSOR_TTL_MS + 10))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn draw_agent_cursor_bgra_renders_without_panicking_at_edges() {
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        draw_agent_cursor_bgra(
+            &mut buf,
+            64,
+            64,
+            AgentCursorOverlay {
+                x: 16384,
+                y: 16384,
+                pressed: true,
+                alpha: 1.0,
+                ripple: Some(0.3),
+            },
+        );
+        assert!(buf.iter().any(|&v| v > 0));
+        // Edge coordinates must stay in-bounds.
+        draw_agent_cursor_bgra(
+            &mut buf,
+            64,
+            64,
+            AgentCursorOverlay {
+                x: TABLET_ABS_MAX,
+                y: TABLET_ABS_MAX,
+                pressed: false,
+                alpha: 0.8,
+                ripple: Some(0.9),
+            },
+        );
     }
 }

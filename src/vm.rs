@@ -709,6 +709,7 @@ struct VmControlHandler {
     memory_mib: usize,
     forwards: Vec<BoundPortForward>,
     display: Option<Arc<Mutex<DisplayState>>>,
+    agent_cursor: Arc<Mutex<crate::display_window::AgentCursorState>>,
     keyboard: Option<Arc<VirtioInputInjector>>,
     tablet: Option<Arc<VirtioInputInjector>>,
 }
@@ -794,6 +795,9 @@ impl ControlHandler for VmControlHandler {
         let Some(ref tab) = self.tablet else {
             return Err("pointer input device not enabled".to_owned());
         };
+        if let Ok(mut ac) = self.agent_cursor.lock() {
+            ac.record_agent_pointer(x, y, buttons, Instant::now());
+        }
         tab.send_pointer(x, y, buttons);
         if scroll != 0 {
             tab.send_scroll(scroll);
@@ -1712,6 +1716,9 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
     let start = Instant::now();
     let seen_msrs = Mutex::new(HashSet::<u32>::new());
 
+    let agent_cursor = Arc::new(Mutex::new(
+        crate::display_window::AgentCursorState::default(),
+    ));
     let control_handler = Arc::new(VmControlHandler {
         ctrl: Arc::clone(&ctrl),
         bus: Arc::clone(&bus),
@@ -1722,6 +1729,7 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         memory_mib: config.memory_mib,
         forwards: bound_forwards.clone(),
         display: display_state.clone(),
+        agent_cursor: Arc::clone(&agent_cursor),
         keyboard: keyboard_injector.clone(),
         tablet: tablet_injector.clone(),
     });
@@ -1895,6 +1903,7 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
         ) {
             let win_title = title.clone();
             let d_win = Arc::clone(d);
+            let ac_win = Arc::clone(&agent_cursor);
             let kb_win = Arc::clone(kb);
             let tab_win = Arc::clone(tab);
             let stop_win = ctrl.stop_flag();
@@ -1908,6 +1917,7 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
                         initial_w: win_w,
                         initial_h: win_h,
                         display: d_win,
+                        agent_cursor: ac_win,
                         keyboard: kb_win,
                         tablet: tab_win,
                         stop: stop_win,
