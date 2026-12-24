@@ -11,8 +11,8 @@ use crate::memory::GuestRam;
 
 const QUEUE_EVENT: usize = 0;
 const QUEUE_STATUS: usize = 1;
-const QUEUE_SIZE: u16 = 64;
-const MAX_PENDING_EVENTS: usize = 256;
+const QUEUE_SIZE: u16 = 256;
+const MAX_PENDING_EVENTS: usize = 512;
 
 // VirtIO input config selectors (spec 5.8.2)
 const VIRTIO_INPUT_CFG_UNSET: u8 = 0x00;
@@ -59,11 +59,16 @@ fn encode_event(ev_type: u16, code: u16, value: u32) -> Vec<u8> {
 pub struct VirtioInputInjector {
     pending: InputEventQueue,
     transport: Arc<dyn VirtioRxSink>,
+    last_buttons: Mutex<u8>,
 }
 
 impl VirtioInputInjector {
     pub fn new(pending: InputEventQueue, transport: Arc<dyn VirtioRxSink>) -> Self {
-        Self { pending, transport }
+        Self {
+            pending,
+            transport,
+            last_buttons: Mutex::new(0),
+        }
     }
 
     fn push_events(&self, events: &[(u16, u16, u32)]) {
@@ -86,16 +91,29 @@ impl VirtioInputInjector {
     pub fn send_pointer(&self, x: u32, y: u32, buttons: u8) {
         let cx = x.min(TABLET_ABS_MAX);
         let cy = y.min(TABLET_ABS_MAX);
-        let left = u32::from((buttons & 1) != 0);
-        self.push_events(&[
-            (EV_ABS, ABS_X, cx),
-            (EV_ABS, ABS_Y, cy),
-            (EV_KEY, BTN_TOUCH, left),
-            (EV_KEY, BTN_LEFT, left),
-            (EV_KEY, BTN_RIGHT, u32::from((buttons & 2) != 0)),
-            (EV_KEY, BTN_MIDDLE, u32::from((buttons & 4) != 0)),
-            (EV_SYN, SYN_REPORT, 0),
-        ]);
+        let prev = {
+            let mut guard = self.last_buttons.lock().unwrap();
+            let p = *guard;
+            *guard = buttons;
+            p
+        };
+        let mut batch = Vec::with_capacity(7);
+        batch.push((EV_ABS, ABS_X, cx));
+        batch.push((EV_ABS, ABS_Y, cy));
+        let changed = prev ^ buttons;
+        if (changed & 1) != 0 {
+            let left = u32::from((buttons & 1) != 0);
+            batch.push((EV_KEY, BTN_TOUCH, left));
+            batch.push((EV_KEY, BTN_LEFT, left));
+        }
+        if (changed & 2) != 0 {
+            batch.push((EV_KEY, BTN_RIGHT, u32::from((buttons & 2) != 0)));
+        }
+        if (changed & 4) != 0 {
+            batch.push((EV_KEY, BTN_MIDDLE, u32::from((buttons & 4) != 0)));
+        }
+        batch.push((EV_SYN, SYN_REPORT, 0));
+        self.push_events(&batch);
     }
 
     pub fn send_scroll(&self, delta: i32) {

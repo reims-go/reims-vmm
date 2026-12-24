@@ -1,28 +1,39 @@
 //! Zero-external-dependency native Win32 GDI interactive display window for `virtio-gpu` + `virtio-input`.
+//!
+//! Design notes for buttery-smooth responsiveness even when guest vCPUs are saturated:
+//! - Uses standard blocking `GetMessageW(..., NULL, 0, 0)` + `WM_TIMER` (16 ms) so titlebar drag,
+//!   resize, clicks, and key events have 0 ms artificial sleep latency and keep painting during drag.
+//! - All `VirtioInputInjector` calls are dispatched asynchronously on a dedicated input worker thread
+//!   with mouse-move coalescing so `wnd_proc` NEVER contends on VM/PCI/IOAPIC locks.
+//! - Framebuffer sync uses `try_lock()` and converts RGBA->BGRA outside the display mutex.
 
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, InvalidateRect,
-    PAINTSTRUCT, SRCCOPY, StretchDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, COLORONCOLOR, DIB_RGB_COLORS, EndPaint,
+    InvalidateRect, PAINTSTRUCT, SRCCOPY, SetStretchBltMode, StretchDIBits,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, MSG,
-    PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOW, SetWindowLongPtrW, ShowWindow,
-    TranslateMessage, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW,
+    KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetTimer,
+    SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::devices::virtio::gpu::DisplayState;
 use crate::devices::virtio::input::{TABLET_ABS_MAX, VirtioInputInjector};
+
+const REFRESH_TIMER_ID: usize = 1;
+const REFRESH_INTERVAL_MS: u32 = 16;
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -73,11 +84,83 @@ pub fn scale_client_to_tablet(x: i32, y: i32, client_w: i32, client_h: i32) -> (
     (cx as u32, cy as u32)
 }
 
+#[derive(Clone, Copy)]
+enum UiInputEvent {
+    Pointer { x: u32, y: u32, buttons: u8 },
+    Scroll(i32),
+    Key { code: u16, pressed: bool },
+}
+
+/// Non-blocking input mailbox with move-coalescing so the Win32 UI thread never stalls.
+struct AsyncInputQueue {
+    inner: Mutex<InputQueueInner>,
+    cv: Condvar,
+}
+
+struct InputQueueInner {
+    queue: VecDeque<UiInputEvent>,
+    closed: bool,
+}
+
+impl AsyncInputQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(InputQueueInner {
+                queue: VecDeque::with_capacity(64),
+                closed: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn push(&self, ev: UiInputEvent) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.closed {
+            return;
+        }
+        // Coalesce consecutive pointer moves with identical button mask to prevent queue storms.
+        if let UiInputEvent::Pointer { buttons, .. } = ev
+            && let Some(UiInputEvent::Pointer {
+                buttons: last_buttons,
+                ..
+            }) = inner.queue.back()
+            && *last_buttons == buttons
+        {
+            inner.queue.pop_back();
+        }
+        if inner.queue.len() >= 128 {
+            inner.queue.pop_front();
+        }
+        inner.queue.push_back(ev);
+        self.cv.notify_one();
+    }
+
+    fn close(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn pop_blocking(&self) -> Option<UiInputEvent> {
+        let mut inner = self.inner.lock().unwrap();
+        loop {
+            if let Some(ev) = inner.queue.pop_front() {
+                return Some(ev);
+            }
+            if inner.closed {
+                return None;
+            }
+            inner = self.cv.wait(inner).unwrap();
+        }
+    }
+}
+
 struct WindowState {
     display: Arc<Mutex<DisplayState>>,
-    keyboard: Arc<VirtioInputInjector>,
-    tablet: Arc<VirtioInputInjector>,
+    input: Arc<AsyncInputQueue>,
+    stop: Arc<AtomicBool>,
     on_close: Box<dyn FnMut() + Send>,
+    rgba_scratch: Vec<u8>,
     bgra: Vec<u8>,
     bgra_w: u32,
     bgra_h: u32,
@@ -88,19 +171,28 @@ struct WindowState {
 
 impl WindowState {
     fn sync_frame(&mut self) -> bool {
-        let st = self.display.lock().unwrap();
-        if st.frame_count == self.last_frame && self.bgra_w == st.width && self.bgra_h == st.height
-        {
-            return false;
-        }
-        let w = st.width;
-        let h = st.height;
+        let (w, h, frame_count) = {
+            let Ok(st) = self.display.try_lock() else {
+                return false;
+            };
+            if st.frame_count == self.last_frame
+                && self.bgra_w == st.width
+                && self.bgra_h == st.height
+            {
+                return false;
+            }
+            let expected = (st.width as usize) * (st.height as usize) * 4;
+            if st.rgba.len() < expected {
+                return false;
+            }
+            self.rgba_scratch.clear();
+            self.rgba_scratch.extend_from_slice(&st.rgba[..expected]);
+            (st.width, st.height, st.frame_count)
+        };
+
         let expected = (w as usize) * (h as usize) * 4;
-        if st.rgba.len() < expected {
-            return false;
-        }
         self.bgra.resize(expected, 0);
-        for (src, dst) in st.rgba[..expected]
+        for (src, dst) in self.rgba_scratch[..expected]
             .as_chunks::<4>()
             .0
             .iter()
@@ -113,7 +205,7 @@ impl WindowState {
         }
         self.bgra_w = w;
         self.bgra_h = h;
-        self.last_frame = st.frame_count;
+        self.last_frame = frame_count;
         true
     }
 
@@ -131,7 +223,11 @@ impl WindowState {
             let _ = GetClientRect(hwnd, &mut rect);
         }
         let (tx, ty) = scale_client_to_tablet(x, y, rect.right - rect.left, rect.bottom - rect.top);
-        self.tablet.send_pointer(tx, ty, self.buttons);
+        self.input.push(UiInputEvent::Pointer {
+            x: tx,
+            y: ty,
+            buttons: self.buttons,
+        });
     }
 }
 
@@ -149,6 +245,21 @@ unsafe extern "system" fn wnd_proc(
     let state = unsafe { &mut *ptr };
 
     match msg {
+        WM_ERASEBKGND => 1,
+        WM_TIMER if wparam == REFRESH_TIMER_ID => {
+            if state.stop.load(Ordering::Acquire) {
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            if state.sync_frame() {
+                unsafe {
+                    let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+            }
+            0
+        }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
             let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
@@ -177,6 +288,7 @@ unsafe extern "system" fn wnd_proc(
                     biClrImportant: 0,
                 };
                 unsafe {
+                    let _ = SetStretchBltMode(hdc, COLORONCOLOR);
                     StretchDIBits(
                         hdc,
                         0,
@@ -200,6 +312,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_MOUSEMOVE => {
+            // Only forward move events when dragging or hovering inside client area.
             state.send_mouse(hwnd, lparam);
             0
         }
@@ -237,19 +350,25 @@ unsafe extern "system" fn wnd_proc(
             let wheel_delta = ((wparam >> 16) & 0xFFFF) as i16;
             let steps = i32::from(wheel_delta) / 120;
             if steps != 0 {
-                state.tablet.send_scroll(steps);
+                state.input.push(UiInputEvent::Scroll(steps));
             }
             0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             if let Some(code) = win32_lparam_to_evdev(lparam) {
-                state.keyboard.send_key(code, true);
+                state.input.push(UiInputEvent::Key {
+                    code,
+                    pressed: true,
+                });
             }
             0
         }
         WM_KEYUP | WM_SYSKEYUP => {
             if let Some(code) = win32_lparam_to_evdev(lparam) {
-                state.keyboard.send_key(code, false);
+                state.input.push(UiInputEvent::Key {
+                    code,
+                    pressed: false,
+                });
             }
             0
         }
@@ -259,6 +378,10 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DESTROY => {
             state.closed = true;
+            unsafe {
+                let _ = KillTimer(hwnd, REFRESH_TIMER_ID);
+                PostQuitMessage(0);
+            }
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -278,8 +401,22 @@ pub struct DisplayWindowConfig {
 }
 
 /// Runs a native Win32 display window pumping `virtio-gpu` frames (~60 Hz) and forwarding
-/// keyboard/mouse input to `virtio-input` until `stop` becomes `true`.
+/// keyboard/mouse input asynchronously to `virtio-input` until `stop` becomes `true`.
 pub fn run_display_window(cfg: DisplayWindowConfig) {
+    let input_queue = AsyncInputQueue::new();
+    let worker_q = Arc::clone(&input_queue);
+    let worker_kb = Arc::clone(&cfg.keyboard);
+    let worker_tab = Arc::clone(&cfg.tablet);
+    let input_worker = std::thread::spawn(move || {
+        while let Some(ev) = worker_q.pop_blocking() {
+            match ev {
+                UiInputEvent::Pointer { x, y, buttons } => worker_tab.send_pointer(x, y, buttons),
+                UiInputEvent::Scroll(delta) => worker_tab.send_scroll(delta),
+                UiInputEvent::Key { code, pressed } => worker_kb.send_key(code, pressed),
+            }
+        }
+    });
+
     let class_name = to_wide("ReimsVmmDisplayClass");
     let win_title = to_wide(&cfg.title);
 
@@ -300,11 +437,18 @@ pub fn run_display_window(cfg: DisplayWindowConfig) {
         let _ = RegisterClassW(&wc);
     }
 
+    // Fit initial client size comfortably on 1080p/1440p DPI-scaled desktops while keeping aspect ratio.
+    let (client_w, client_h) = if cfg.initial_w > 960 {
+        let h = ((u64::from(cfg.initial_h) * 960) / u64::from(cfg.initial_w.max(1))) as i32;
+        (960, h.max(360))
+    } else {
+        (cfg.initial_w as i32, cfg.initial_h as i32)
+    };
     let mut rect = RECT {
         left: 0,
         top: 0,
-        right: cfg.initial_w as i32,
-        bottom: cfg.initial_h as i32,
+        right: client_w,
+        bottom: client_h,
     };
     unsafe {
         let _ = AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, 0);
@@ -328,14 +472,17 @@ pub fn run_display_window(cfg: DisplayWindowConfig) {
     };
     if hwnd.is_null() {
         eprintln!("[reims-vmm] warning: CreateWindowExW failed; running headless");
+        input_queue.close();
+        let _ = input_worker.join();
         return;
     }
 
     let mut state = Box::new(WindowState {
         display: cfg.display,
-        keyboard: cfg.keyboard,
-        tablet: cfg.tablet,
+        input: Arc::clone(&input_queue),
+        stop: Arc::clone(&cfg.stop),
         on_close: cfg.on_close,
+        rgba_scratch: Vec::new(),
         bgra: Vec::new(),
         bgra_w: 0,
         bgra_h: 0,
@@ -347,30 +494,26 @@ pub fn run_display_window(cfg: DisplayWindowConfig) {
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetTimer(hwnd, REFRESH_TIMER_ID, REFRESH_INTERVAL_MS, None);
     }
 
     let mut msg: MSG = unsafe { std::mem::zeroed() };
-    while !cfg.stop.load(Ordering::Acquire) && !state.closed {
-        while unsafe { PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) } != 0 {
-            unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+    while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
-        if state.sync_frame() {
-            unsafe {
-                let _ = InvalidateRect(hwnd, std::ptr::null(), 0);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(16));
     }
 
     unsafe {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         if !state.closed {
+            let _ = KillTimer(hwnd, REFRESH_TIMER_ID);
             let _ = DestroyWindow(hwnd);
         }
     }
+    input_queue.close();
+    let _ = input_worker.join();
 }
 
 #[cfg(test)]
@@ -379,11 +522,8 @@ mod tests {
 
     #[test]
     fn maps_win32_scancodes_to_linux_evdev() {
-        // Enter (sc=0x1C, non-extended) -> KEY_ENTER (28)
         assert_eq!(win32_lparam_to_evdev(0x1C << 16), Some(28));
-        // Arrow Up (sc=0x48, extended) -> KEY_UP (103)
         assert_eq!(win32_lparam_to_evdev((0x48 << 16) | (1 << 24)), Some(103));
-        // Space (sc=0x39, non-extended) -> KEY_SPACE (57)
         assert_eq!(win32_lparam_to_evdev(0x39 << 16), Some(57));
         assert_eq!(win32_lparam_to_evdev(0), None);
     }
