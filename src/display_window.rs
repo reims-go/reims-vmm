@@ -15,18 +15,18 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, COLORONCOLOR, DIB_RGB_COLORS, EndPaint,
-    InvalidateRect, PAINTSTRUCT, SRCCOPY, SetStretchBltMode, StretchDIBits,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, DIB_RGB_COLORS, EndPaint, HALFTONE,
+    InvalidateRect, PAINTSTRUCT, SRCCOPY, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRect, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, IDC_ARROW,
-    KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW, SW_SHOW, SetTimer,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, IDC_ARROW, KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassW,
+    SM_CXSCREEN, SM_CYSCREEN, SW_SHOW, SetTimer, SetWindowLongPtrW, ShowWindow, TranslateMessage,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::devices::virtio::gpu::DisplayState;
@@ -40,6 +40,23 @@ fn to_wide(s: &str) -> Vec<u16> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect()
+}
+
+fn enable_per_monitor_dpi_awareness() {
+    type SetDpiCtxFn = unsafe extern "system" fn(isize) -> i32;
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    let user32 = to_wide("user32.dll");
+    unsafe {
+        let hmod = GetModuleHandleW(user32.as_ptr());
+        if hmod.is_null() {
+            return;
+        }
+        let proc = GetProcAddress(hmod, c"SetProcessDpiAwarenessContext".as_ptr().cast());
+        if let Some(f) = proc {
+            let set_dpi: SetDpiCtxFn = std::mem::transmute(f);
+            let _ = set_dpi(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+    }
 }
 
 /// Maps a Windows `WM_KEYDOWN`/`WM_KEYUP` `lParam` hardware scan code to a Linux `evdev` keycode.
@@ -288,7 +305,8 @@ unsafe extern "system" fn wnd_proc(
                     biClrImportant: 0,
                 };
                 unsafe {
-                    let _ = SetStretchBltMode(hdc, COLORONCOLOR);
+                    let _ = SetStretchBltMode(hdc, HALFTONE);
+                    let _ = SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
                     StretchDIBits(
                         hdc,
                         0,
@@ -417,6 +435,9 @@ pub fn run_display_window(cfg: DisplayWindowConfig) {
         }
     });
 
+    // Opt into Per-Monitor V2 DPI awareness so Windows DWM does not bitmap-upscale the window.
+    enable_per_monitor_dpi_awareness();
+
     let class_name = to_wide("ReimsVmmDisplayClass");
     let win_title = to_wide(&cfg.title);
 
@@ -437,13 +458,21 @@ pub fn run_display_window(cfg: DisplayWindowConfig) {
         let _ = RegisterClassW(&wc);
     }
 
-    // Fit initial client size comfortably on 1080p/1440p DPI-scaled desktops while keeping aspect ratio.
-    let (client_w, client_h) = if cfg.initial_w > 960 {
-        let h = ((u64::from(cfg.initial_h) * 960) / u64::from(cfg.initial_w.max(1))) as i32;
-        (960, h.max(360))
-    } else {
-        (cfg.initial_w as i32, cfg.initial_h as i32)
-    };
+    // Prefer native 1:1 physical pixel size for razor-sharp rendering; only downscale if the
+    // framebuffer exceeds 85% of the primary monitor's physical resolution.
+    let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(800);
+    let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(600);
+    let max_w = (screen_w * 85) / 100;
+    let max_h = (screen_h * 85) / 100;
+    let mut client_w = cfg.initial_w as i32;
+    let mut client_h = cfg.initial_h as i32;
+    if client_w > max_w || client_h > max_h {
+        let sx = f64::from(max_w) / f64::from(client_w.max(1));
+        let sy = f64::from(max_h) / f64::from(client_h.max(1));
+        let scale = sx.min(sy).min(1.0);
+        client_w = ((f64::from(client_w) * scale).round() as i32).max(480);
+        client_h = ((f64::from(client_h) * scale).round() as i32).max(320);
+    }
     let mut rect = RECT {
         left: 0,
         top: 0,
