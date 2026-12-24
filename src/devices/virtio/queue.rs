@@ -8,10 +8,16 @@ use crate::memory::GuestRam;
 pub const VIRTQ_DESC_F_NEXT: u16 = 1 << 0;
 /// Descriptor flag: buffer is device-writable (otherwise device-readable).
 pub const VIRTQ_DESC_F_WRITE: u16 = 1 << 1;
+/// Descriptor flag: buffer holds a table of descriptors (`VIRTIO_F_INDIRECT_DESC`).
+pub const VIRTQ_DESC_F_INDIRECT: u16 = 1 << 2;
 /// Available ring flag: driver suppresses device used-buffer notifications.
 pub const VIRTQ_AVAIL_F_NO_INTERRUPT: u16 = 1 << 0;
 
 const DESC_ENTRY_SIZE: u64 = 16;
+/// Upper bound on entries accepted in one indirect table (64 KiB of descriptors). Linux
+/// `virtio-gpu` emits one entry per page for vmalloc-backed command buffers, so this must be
+/// allowed to exceed the queue size.
+const MAX_INDIRECT_ENTRIES: u32 = 4096;
 
 /// One parsed descriptor from a guest split virtqueue descriptor chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,16 +92,17 @@ impl VirtQueue {
         self.next_avail = self.next_avail.wrapping_add(1);
 
         let mut chain = Vec::with_capacity(4);
+        let mut table = self.desc_table;
+        let mut table_len = u32::from(self.size);
+        let mut in_indirect = false;
         let mut idx = head;
-        let mut steps = 0u16;
+        let mut steps = 0u32;
         loop {
-            if idx >= self.size || steps >= self.size {
+            if u32::from(idx) >= table_len || steps >= table_len {
                 // Corrupt descriptor index or cycle — drop chain safely.
                 return None;
             }
-            let desc_gpa = self
-                .desc_table
-                .checked_add(u64::from(idx) * DESC_ENTRY_SIZE)?;
+            let desc_gpa = table.checked_add(u64::from(idx) * DESC_ENTRY_SIZE)?;
             let mut raw = [0u8; 16];
             mem.read_gpa(desc_gpa, &mut raw).ok()?;
 
@@ -106,6 +113,25 @@ impl VirtQueue {
 
             // Reject descriptor ranges that overflow u64.
             addr.checked_add(u64::from(len))?;
+
+            if (flags & VIRTQ_DESC_F_INDIRECT) != 0 {
+                // Nested tables and INDIRECT|NEXT are forbidden by the specification.
+                if in_indirect
+                    || (flags & VIRTQ_DESC_F_NEXT) != 0
+                    || !len.is_multiple_of(DESC_ENTRY_SIZE as u32)
+                {
+                    return None;
+                }
+                table = addr;
+                table_len = len / DESC_ENTRY_SIZE as u32;
+                if table_len > MAX_INDIRECT_ENTRIES {
+                    return None;
+                }
+                in_indirect = true;
+                idx = 0;
+                steps = 0;
+                continue;
+            }
 
             chain.push(Descriptor {
                 addr,
@@ -235,6 +261,42 @@ mod tests {
         mem.write_u16_gpa(q.avail_ring, VIRTQ_AVAIL_F_NO_INTERRUPT)
             .unwrap();
         assert!(!q.should_notify(&mem));
+    }
+
+    #[test]
+    fn follows_indirect_tables_longer_than_the_queue_and_rejects_nesting() {
+        let mem = GuestMemory::new(64 * 1024).unwrap().into_ram();
+        let mut q = VirtQueue::new(4);
+        q.desc_table = 0x1000;
+        q.avail_ring = 0x2000;
+        q.used_ring = 0x3000;
+        q.ready = true;
+
+        // Head 1 -> indirect table of 10 entries (more than the 4-entry queue).
+        let table = 0x4000u64;
+        write_desc(&mem, q.desc_table, 1, table, 160, VIRTQ_DESC_F_INDIRECT, 0);
+        for i in 0..10u16 {
+            let flags = if i < 9 {
+                VIRTQ_DESC_F_NEXT
+            } else {
+                VIRTQ_DESC_F_WRITE
+            };
+            let addr = 0x8000 + u64::from(i) * 0x100;
+            write_desc(&mem, table, i, addr, 16, flags, i + 1);
+        }
+        mem.write_u16_gpa(q.avail_ring + 4, 1).unwrap();
+        mem.store_u16_release(q.avail_ring + 2, 1).unwrap();
+        let (head, chain) = q.pop_chain(&mem).expect("indirect chain");
+        assert_eq!(head, 1);
+        assert_eq!(chain.len(), 10);
+        assert_eq!(chain[9].addr, 0x8900);
+        assert!(chain[9].is_write && !chain[8].is_write);
+
+        // An indirect descriptor inside an indirect table is rejected.
+        write_desc(&mem, table, 0, 0x5000, 16, VIRTQ_DESC_F_INDIRECT, 0);
+        mem.write_u16_gpa(q.avail_ring + 6, 1).unwrap();
+        mem.store_u16_release(q.avail_ring + 2, 2).unwrap();
+        assert!(q.pop_chain(&mem).is_none());
     }
 
     #[test]

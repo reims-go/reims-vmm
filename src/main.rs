@@ -24,6 +24,8 @@ use std::time::Duration;
 use control::ControlSpec;
 use devices::virtio::VirtioTransportKind;
 use devices::virtio::blk::DiskSpec;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use devices::virtio::gpu::GpuBackendKind;
 use net::{DEFAULT_GUEST_MAC, NetConfig, PortForwardSpec, parse_mac};
 
 const DEFAULT_CMDLINE: &str = "console=ttyS0,115200n8 earlycon=uart8250,io,0x3f8,115200n8";
@@ -86,8 +88,12 @@ Options:
   --mac <xx:xx:xx:xx:xx:xx>          Guest MAC address (implies --net; default 52:54:00:12:34:56)
   --port-forward <[127.0.0.1:]h:g>   Forward TCP 127.0.0.1:h -> guest:g (repeatable, implies --net)
   --no-rng                           Disable default virtio-rng entropy device
-  --gpu                              Enable virtio-gpu 2D + virtio-input (default 1280x720, implies PCI)
-  --display <WxH>                    Enable virtio-gpu 2D with custom resolution (e.g. 1280x720)
+  --gpu                              Enable virtio-gpu + virtio-input (default 1280x720, implies PCI)
+  --display <WxH>                    Enable virtio-gpu with custom resolution (e.g. 1280x720)
+  --gpu-backend <auto|2d|virgl>      virtio-gpu backend (implies --gpu; default: auto)
+                                     auto:  VirGL 3D when libvirglrenderer-1.dll works, else 2d
+                                     2d:    built-in software scanout, no external libraries
+                                     virgl: VirGL 3D, fail if it cannot be initialized
   --window                           Open a native interactive Windows display window (implies --gpu)
   --window-title <title>             Custom title for --window (default: 'Reims VMM')
   --screenshot-out <path.png>        Save final virtio-gpu framebuffer PNG on VM exit
@@ -195,6 +201,7 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
     let mut port_forwards: Vec<PortForwardSpec> = Vec::new();
     let mut enable_rng = true;
     let mut display: Option<(u32, u32)> = None;
+    let mut gpu_backend = GpuBackendKind::default();
     let mut enable_window = false;
     let mut window_title = "Reims VMM".to_owned();
     let mut screenshot_out: Option<PathBuf> = None;
@@ -332,6 +339,16 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
                     .get(i)
                     .ok_or_else(|| AppError::Cli("--display requires <W>x<H>".to_owned()))?;
                 display = Some(parse_display(raw).map_err(AppError::Cli)?);
+            }
+            "--gpu-backend" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    AppError::Cli("--gpu-backend requires 'auto', '2d' or 'virgl'".to_owned())
+                })?;
+                gpu_backend = GpuBackendKind::parse(raw).map_err(AppError::Cli)?;
+                if display.is_none() {
+                    display = Some((1280, 720));
+                }
             }
             "--window" => {
                 enable_window = true;
@@ -589,6 +606,7 @@ fn run_boot_cli(args: &[String]) -> Result<ExitCode, AppError> {
         net: net_cfg,
         enable_rng,
         display,
+        gpu_backend,
         window: enable_window.then_some(window_title),
         screenshot_out,
         virtio_transport,

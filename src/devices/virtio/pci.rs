@@ -6,8 +6,9 @@ use crate::devices::ioapic::IoApic;
 use crate::devices::pci::{PciDevice, read_config_bytes, write_config_bytes};
 use crate::devices::virtio::queue::VirtQueue;
 use crate::devices::virtio::{
-    VIRTIO_F_VERSION_1, VIRTIO_ID_BLOCK, VIRTIO_ID_GPU, VIRTIO_ID_INPUT, VIRTIO_ID_NET,
-    VIRTIO_ID_RNG, VirtioDevice, VirtioRxSink,
+    ChainToken, DeferredCompletion, VIRTIO_F_VERSION_1, VIRTIO_ID_BLOCK, VIRTIO_ID_GPU,
+    VIRTIO_ID_INPUT, VIRTIO_ID_NET, VIRTIO_ID_RNG, VirtioCompletionSink, VirtioDevice,
+    VirtioRxSink, write_chain_bytes,
 };
 use crate::memory::GuestRam;
 
@@ -24,30 +25,30 @@ const VIRTIO_PCI_CAP_DEVICE_CFG: u8 = 4;
 /// Total size of the single 64-bit MMIO BAR0 aperture (16 KiB: 4 × 4 KiB regions).
 pub const VIRTIO_PCI_BAR0_SIZE: u64 = 0x4000;
 const COMMON_CFG_OFFSET: u64 = 0x0000;
-const ISR_CFG_OFFSET: u64 = 0x1000;
-const DEVICE_CFG_OFFSET: u64 = 0x2000;
-const NOTIFY_CFG_OFFSET: u64 = 0x3000;
+pub(super) const ISR_CFG_OFFSET: u64 = 0x1000;
+pub(super) const DEVICE_CFG_OFFSET: u64 = 0x2000;
+pub(super) const NOTIFY_CFG_OFFSET: u64 = 0x3000;
 const NOTIFY_OFF_MULTIPLIER: u32 = 4;
 
 // VirtIO 1.0 common_cfg register offsets (spec 4.1.4.3)
-const COMMON_DEVICE_FEATURE_SELECT: u64 = 0x00;
-const COMMON_DEVICE_FEATURE: u64 = 0x04;
-const COMMON_DRIVER_FEATURE_SELECT: u64 = 0x08;
-const COMMON_DRIVER_FEATURE: u64 = 0x0C;
+pub(super) const COMMON_DEVICE_FEATURE_SELECT: u64 = 0x00;
+pub(super) const COMMON_DEVICE_FEATURE: u64 = 0x04;
+pub(super) const COMMON_DRIVER_FEATURE_SELECT: u64 = 0x08;
+pub(super) const COMMON_DRIVER_FEATURE: u64 = 0x0C;
 const COMMON_MSIX_CONFIG: u64 = 0x10;
 const COMMON_NUM_QUEUES: u64 = 0x12;
-const COMMON_DEVICE_STATUS: u64 = 0x14;
+pub(super) const COMMON_DEVICE_STATUS: u64 = 0x14;
 const COMMON_CONFIG_GENERATION: u64 = 0x15;
-const COMMON_QUEUE_SELECT: u64 = 0x16;
-const COMMON_QUEUE_SIZE: u64 = 0x18;
+pub(super) const COMMON_QUEUE_SELECT: u64 = 0x16;
+pub(super) const COMMON_QUEUE_SIZE: u64 = 0x18;
 const COMMON_QUEUE_MSIX_VECTOR: u64 = 0x1A;
-const COMMON_QUEUE_ENABLE: u64 = 0x1C;
+pub(super) const COMMON_QUEUE_ENABLE: u64 = 0x1C;
 const COMMON_QUEUE_NOTIFY_OFF: u64 = 0x1E;
-const COMMON_QUEUE_DESC_LOW: u64 = 0x20;
+pub(super) const COMMON_QUEUE_DESC_LOW: u64 = 0x20;
 const COMMON_QUEUE_DESC_HIGH: u64 = 0x24;
-const COMMON_QUEUE_DRIVER_LOW: u64 = 0x28;
+pub(super) const COMMON_QUEUE_DRIVER_LOW: u64 = 0x28;
 const COMMON_QUEUE_DRIVER_HIGH: u64 = 0x2C;
-const COMMON_QUEUE_DEVICE_LOW: u64 = 0x30;
+pub(super) const COMMON_QUEUE_DEVICE_LOW: u64 = 0x30;
 const COMMON_QUEUE_DEVICE_HIGH: u64 = 0x34;
 
 // Device status bits
@@ -89,7 +90,13 @@ pub struct VirtioPciTransport {
     queue_sel: u16,
     isr_status: u8,
     status: u8,
+    /// Status value before the last reset, reported while an asynchronous reset is running.
+    status_before_reset: u8,
     config_generation: u8,
+    /// Advanced on every device reset; completions carrying an older epoch are discarded.
+    device_epoch: u64,
+    /// Chains per queue handed to the device but not completed yet.
+    in_flight: Vec<u16>,
 }
 
 impl VirtioPciTransport {
@@ -101,7 +108,7 @@ impl VirtioPciTransport {
         initial_bar0: u64,
     ) -> Self {
         let dev_id = device.device_id();
-        let queues = device
+        let queues: Vec<VirtQueue> = device
             .queue_max_sizes()
             .iter()
             .map(|&max_size| VirtQueue::new(max_size))
@@ -182,6 +189,7 @@ impl VirtioPciTransport {
         config[0x80..0x84].copy_from_slice(&NOTIFY_OFF_MULTIPLIER.to_le_bytes());
 
         Self {
+            in_flight: vec![0; queues.len()],
             device,
             queues,
             mem,
@@ -197,8 +205,23 @@ impl VirtioPciTransport {
             queue_sel: 0,
             isr_status: 0,
             status: 0,
+            status_before_reset: 0,
             config_generation: 0,
+            device_epoch: 0,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn chains_in_flight(&self, queue_idx: usize) -> u16 {
+        self.in_flight[queue_idx]
+    }
+
+    /// Wraps the transport for sharing and gives the device its deferred-completion sink.
+    pub fn into_shared(self) -> Arc<Mutex<Self>> {
+        let shared = Arc::new(Mutex::new(self));
+        let weak = Arc::downgrade(&shared);
+        shared.lock().unwrap().device.attach_completion_sink(weak);
+        shared
     }
 
     fn command_reg(&self) -> u16 {
@@ -218,7 +241,12 @@ impl VirtioPciTransport {
             self.isr_status = 0;
             self.ioapic.lock().unwrap().set_level(self.gsi, false);
         }
+        if self.status != 0 {
+            self.status_before_reset = self.status;
+        }
         self.status = 0;
+        self.device_epoch += 1;
+        self.in_flight.fill(0);
         for q in &mut self.queues {
             q.reset();
         }
@@ -263,10 +291,15 @@ impl VirtioPciTransport {
             COMMON_MSIX_CONFIG => 0xFFFF,
             COMMON_NUM_QUEUES => self.queues.len() as u64,
             COMMON_DEVICE_STATUS => {
-                if size == 1 {
-                    u64::from(self.status)
+                let status = if self.status == 0 && self.device.reset_pending() {
+                    self.status_before_reset
                 } else {
-                    u64::from(self.status) | (u64::from(self.config_generation) << 8)
+                    self.status
+                };
+                if size == 1 {
+                    u64::from(status)
+                } else {
+                    u64::from(status) | (u64::from(self.config_generation) << 8)
                 }
             }
             COMMON_CONFIG_GENERATION => u64::from(self.config_generation),
@@ -415,10 +448,24 @@ impl VirtioPciTransport {
             return;
         }
         let mut processed_any = false;
-        while let Some((head_idx, chain)) = q.pop_chain(&self.mem) {
-            let written = self.device.process_chain(queue_idx, &chain, &self.mem);
-            if q.add_used(&self.mem, head_idx, written).is_ok() {
-                processed_any = true;
+        // A driver can never have more than `size` chains outstanding; enforcing that bounds the
+        // work queued to asynchronous devices. `complete_chains` resumes a queue stopped here.
+        while self.in_flight[queue_idx] < q.size {
+            let Some((head_idx, chain)) = q.pop_chain(&self.mem) else {
+                break;
+            };
+            let token = ChainToken {
+                queue_idx,
+                head: head_idx,
+                epoch: self.device_epoch,
+            };
+            match self.device.submit_chain(token, chain, &self.mem) {
+                Some(written) => {
+                    if q.add_used(&self.mem, head_idx, written).is_ok() {
+                        processed_any = true;
+                    }
+                }
+                None => self.in_flight[queue_idx] += 1,
             }
         }
 
@@ -465,6 +512,43 @@ impl VirtioPciTransport {
             if notify {
                 self.raise_used_irq();
             }
+        }
+    }
+}
+
+impl VirtioCompletionSink for Mutex<VirtioPciTransport> {
+    fn complete_chains(&self, completions: Vec<DeferredCompletion>) {
+        let mut guard = self.lock().unwrap();
+        let t = &mut *guard;
+        let mut notify = false;
+        let mut resume = Vec::new();
+        for c in completions {
+            let ChainToken {
+                queue_idx,
+                head,
+                epoch,
+            } = c.token;
+            if epoch != t.device_epoch || queue_idx >= t.queues.len() {
+                continue;
+            }
+            let q = &mut t.queues[queue_idx];
+            if t.in_flight[queue_idx] >= q.size && !resume.contains(&queue_idx) {
+                resume.push(queue_idx);
+            }
+            t.in_flight[queue_idx] = t.in_flight[queue_idx].saturating_sub(1);
+            if !q.is_valid() {
+                continue;
+            }
+            let written = write_chain_bytes(&c.chain, &t.mem, &c.response);
+            if q.add_used(&t.mem, head, written).is_ok() {
+                notify |= q.should_notify(&t.mem);
+            }
+        }
+        if notify {
+            t.raise_used_irq();
+        }
+        for queue_idx in resume {
+            t.handle_queue_notify(queue_idx);
         }
     }
 }

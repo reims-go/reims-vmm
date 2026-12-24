@@ -31,7 +31,7 @@ use crate::devices::ioapic::IoApic;
 use crate::devices::pci::{PCI_ECAM_BASE, PCI_ECAM_SIZE};
 use crate::devices::serial::{COM1_IRQ, Serial16550};
 use crate::devices::virtio::blk::{DiskSpec, VirtioBlk};
-use crate::devices::virtio::gpu::{DisplayState, VirtioGpu};
+use crate::devices::virtio::gpu::{DisplayState, GpuBackendKind, VirtioGpu};
 use crate::devices::virtio::input::{InputEventQueue, VirtioInput, VirtioInputInjector};
 use crate::devices::virtio::net::{VirtioNet, VirtioNetRxDeliverer};
 use crate::devices::virtio::rng::VirtioRng;
@@ -103,6 +103,7 @@ pub struct LinuxVmConfig {
     pub net: Option<NetConfig>,
     pub enable_rng: bool,
     pub display: Option<(u32, u32)>,
+    pub gpu_backend: GpuBackendKind,
     pub window: Option<String>,
     pub screenshot_out: Option<PathBuf>,
     pub virtio_transport: VirtioTransportKind,
@@ -776,8 +777,9 @@ impl ControlHandler for VmControlHandler {
         let Some(ref d) = self.display else {
             return Err("display device not enabled".to_owned());
         };
-        let st = d.lock().unwrap();
-        Ok(st.encode_png())
+        // Cloning only bumps the frame's reference count; encoding runs without the display lock.
+        let frame = d.lock().unwrap().clone();
+        Ok(frame.encode_png())
     }
 
     fn input_key(&self, code: u16, pressed: bool) -> Result<(), String> {
@@ -1462,12 +1464,17 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
     let mut kbd_pending: Option<InputEventQueue> = None;
     let mut tablet_slot_index: Option<usize> = None;
     let mut tablet_pending: Option<InputEventQueue> = None;
+    let mut gpu_worker = None;
     if let Some((w, h)) = config.display {
-        let (gpu, state) = VirtioGpu::new(w, h);
+        let (gpu, state, worker) = VirtioGpu::new(w, h, config.gpu_backend)?;
         let slot = VirtioSlotLayout::for_slot(virtio_pending.len())?;
         if config.verbose {
-            eprintln!("[reims-vmm] virtio-gpu: {w}x{h} 2D scanout");
+            eprintln!(
+                "[reims-vmm] virtio-gpu: {w}x{h} scanout, {} backend",
+                gpu.backend_name()
+            );
         }
+        gpu_worker = Some(worker);
         display_state = Some(state);
         virtio_pending.push((slot, Box::new(gpu)));
 
@@ -1973,6 +1980,8 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
     drop(console_guard);
     drop(named_pipe_server);
     drop(control_handler);
+    // Join the GPU worker first: it completes chains and injects interrupts into the partition.
+    drop(gpu_worker);
     // Drop VirtIO devices (closing host disk/serial handles) before tearing down WHP partition.
     drop(bus);
     partition.close()?;
@@ -1990,7 +1999,7 @@ pub fn run_linux_vm(config: LinuxVmConfig) -> Result<VmRunReport, String> {
     }
 
     let display_frames = if let Some(ref d) = display_state {
-        let st = d.lock().unwrap();
+        let st = d.lock().unwrap().clone();
         if let Some(ref out_path) = config.screenshot_out {
             if let Some(parent) = out_path.parent()
                 && !parent.as_os_str().is_empty()

@@ -108,13 +108,8 @@ impl DeviceBus {
     ) -> Result<(u8, u8, u64, Arc<dyn VirtioRxSink>), String> {
         let mut pci = self.pci_bus.lock().unwrap();
         let (slot, gsi, bar0) = pci.allocate_slot(VIRTIO_PCI_BAR0_SIZE)?;
-        let transport = Arc::new(Mutex::new(VirtioPciTransport::new(
-            device,
-            mem,
-            Arc::clone(&self.ioapic),
-            gsi,
-            bar0,
-        )));
+        let transport =
+            VirtioPciTransport::new(device, mem, Arc::clone(&self.ioapic), gsi, bar0).into_shared();
         let pci_dev: Arc<Mutex<dyn PciDevice>> = transport.clone();
         pci.attach_device(slot, pci_dev);
         let sink: Arc<dyn VirtioRxSink> = transport;

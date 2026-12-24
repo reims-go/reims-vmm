@@ -5,7 +5,8 @@
 //!   resize, clicks, and key events have 0 ms artificial sleep latency and keep painting during drag.
 //! - All `VirtioInputInjector` calls are dispatched asynchronously on a dedicated input worker thread
 //!   with mouse-move coalescing so `wnd_proc` NEVER contends on VM/PCI/IOAPIC locks.
-//! - Framebuffer sync uses `try_lock()` and converts RGBA->BGRA outside the display mutex.
+//! - Framebuffer sync uses `try_lock()`, takes a shared handle to the latest immutable frame, and
+//!   converts RGBA->BGRA outside the display mutex.
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -177,7 +178,6 @@ struct WindowState {
     input: Arc<AsyncInputQueue>,
     stop: Arc<AtomicBool>,
     on_close: Box<dyn FnMut() + Send>,
-    rgba_scratch: Vec<u8>,
     bgra: Vec<u8>,
     bgra_w: u32,
     bgra_h: u32,
@@ -188,7 +188,7 @@ struct WindowState {
 
 impl WindowState {
     fn sync_frame(&mut self) -> bool {
-        let (w, h, frame_count) = {
+        let frame = {
             let Ok(st) = self.display.try_lock() else {
                 return false;
             };
@@ -198,18 +198,16 @@ impl WindowState {
             {
                 return false;
             }
-            let expected = (st.width as usize) * (st.height as usize) * 4;
-            if st.rgba.len() < expected {
-                return false;
-            }
-            self.rgba_scratch.clear();
-            self.rgba_scratch.extend_from_slice(&st.rgba[..expected]);
-            (st.width, st.height, st.frame_count)
+            st.clone()
         };
 
+        let (w, h) = (frame.width, frame.height);
         let expected = (w as usize) * (h as usize) * 4;
+        if frame.rgba.len() < expected {
+            return false;
+        }
         self.bgra.resize(expected, 0);
-        for (src, dst) in self.rgba_scratch[..expected]
+        for (src, dst) in frame.rgba[..expected]
             .as_chunks::<4>()
             .0
             .iter()
@@ -222,7 +220,7 @@ impl WindowState {
         }
         self.bgra_w = w;
         self.bgra_h = h;
-        self.last_frame = frame_count;
+        self.last_frame = frame.frame_count;
         true
     }
 
@@ -511,7 +509,6 @@ pub fn run_display_window(cfg: DisplayWindowConfig) {
         input: Arc::clone(&input_queue),
         stop: Arc::clone(&cfg.stop),
         on_close: cfg.on_close,
-        rgba_scratch: Vec::new(),
         bgra: Vec::new(),
         bgra_w: 0,
         bgra_h: 0,

@@ -122,6 +122,16 @@ impl GuestRam {
         translate_gpa_offset(self.size, gpa, len)
     }
 
+    /// Host pointer to a bounds-checked guest range, for libraries that access guest RAM directly
+    /// (scatter-gather backing of GPU resources). The caller must keep this `GuestRam` alive for
+    /// as long as the pointer is in use and must never form references through it.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn host_ptr(&self, gpa: u64, len: usize) -> Result<*mut u8, String> {
+        let offset = self.gpa_to_host_offset(gpa, len)?;
+        // SAFETY: `gpa_to_host_offset` verified `[offset..offset+len]` is within the allocation.
+        Ok(unsafe { self.ptr.as_ptr().add(offset) })
+    }
+
     /// Reads `dst.len()` bytes from guest physical address `gpa` using raw-pointer copy.
     pub fn read_gpa(&self, gpa: u64, dst: &mut [u8]) -> Result<(), String> {
         if dst.is_empty() {

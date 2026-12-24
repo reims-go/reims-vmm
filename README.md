@@ -57,6 +57,7 @@ cargo build --locked --release
 - `--serial-log <path>`：将客户机 COM1 输出写入/追加到日志文件。
 - `--quiet-serial`：禁止将 COM1 输出打印到宿主机 stdout。
 - `--no-rng`：禁用默认附加的 `virtio-rng` 熵源设备。
+- `--gpu-backend <auto|2d|virgl>`：选择 `virtio-gpu` 后端（隐含 `--gpu`，默认 `auto`）。`virgl` 在运行时动态加载 `libvirglrenderer-1.dll`（先查可执行文件所在目录，再查标准搜索路径；依赖 `libepoxy-0.dll`、`libwinpthread-1.dll`），由宿主 GPU 执行客户机 OpenGL；`auto` 在 DLL 或 WGL 不可用时回退到内置 `2d` 软件后端，`virgl` 则直接报错退出。
 
 **示例：2 核 SMP + 用户态网络 + 动态端口转发 + 控制面 RPC v1（`stdio`）：**
 
